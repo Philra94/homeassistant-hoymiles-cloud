@@ -169,6 +169,7 @@ async def main() -> None:
     with TemporaryDirectory(prefix="hoymiles-ha-smoke-") as config_dir:
         hass = HomeAssistant(config_dir)
         hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
         frame.async_setup(hass)
         hass.data[dr.DATA_REGISTRY] = dr.DeviceRegistry(hass)
         await dr.async_get(hass).async_load(load_empty=True)

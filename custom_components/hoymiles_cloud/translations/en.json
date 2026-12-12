@@ -13,7 +13,10 @@
       },
       "confirm": {
         "title": "Confirm Stations",
-        "description": "Authentication succeeded. The following stations were discovered: {stations}"
+        "description": "Authentication succeeded. The following stations were discovered: {stations}",
+        "data": {
+          "configure_local": "Set up local HYT readings (optional)"
+        }
       },
       "reauth_confirm": {
         "title": "Reauthenticate Hoymiles Cloud",
@@ -23,6 +26,22 @@
           "password": "Password",
           "auth_mode": "Authentication mode",
           "app_version": "Override app version (optional)"
+        }
+      },
+      "local_station": {
+        "title": "Select a HYT station",
+        "description": "Choose the station whose DTS Wi-Fi stick you want Home Assistant to read.",
+        "data": {
+          "station": "Station"
+        }
+      },
+      "local_host": {
+        "title": "Connect the DTS Wi-Fi stick",
+        "description": "Home Assistant will verify the Wi-Fi stick belongs to {station}. Leave the address blank to search the local network.",
+        "data": {
+          "host": "DTS IP address or hostname",
+          "skip_local": "Continue without changing the Wi-Fi connection",
+          "remove_local": "Remove Wi-Fi connection for this station"
         }
       }
     },
@@ -43,7 +62,12 @@
       "no_accessible_stations": "Authentication succeeded, but no accessible stations were returned for this account",
       "unknown": "Unexpected error",
       "account_mismatch": "Use the same account as this integration entry",
-      "already_configured": "This account is already configured"
+      "already_configured": "This account is already configured",
+      "local_invalid_host": "Enter a private IPv4 address or a local hostname.",
+      "local_identity": "The DTS and cloud inventories must match a station with one supported HYT and no microinverters.",
+      "local_cannot_connect": "Could not read the DTS on TCP port 10081 or verify the cloud inventory. Check the address and whether Home Assistant can reach the stick.",
+      "local_not_found": "No matching DTS was found. Enter the stick's IPv4 address or hostname.",
+      "local_multiple": "Several addresses matched. Enter the IP address or hostname of the stick you want to use."
     }
   },
   "selector": {
@@ -67,12 +91,38 @@
           "fetch_grid_indicators": "Fetch 3-phase grid indicators",
           "fetch_energy_flow": "Fetch daily energy-flow statistics",
           "fetch_eps_profit": "Fetch EPS profit and spend statistics",
-          "fast_polling": "Enable fast cloud power updates (experimental)"
+          "fast_polling": "Enable fast cloud power updates (experimental)",
+          "configure_local": "Set up, change, or remove local HYT readings",
+          "local_interval": "Wi-Fi update interval (seconds)"
         },
         "data_description": {
-          "fast_polling": "Uses a separate live stream for PV and charger power. Cadence depends on the device; other readings keep the normal update interval."
+          "fast_polling": "Uses a separate live stream for PV and charger power. Cadence depends on the device; other readings keep the normal update interval.",
+          "local_interval": "Default: 120 seconds. Shorter intervals can interfere with cloud uploads on some DTS firmware."
+        }
+      },
+      "local_station": {
+        "title": "Select a HYT station",
+        "description": "Choose the station whose DTS Wi-Fi stick you want Home Assistant to read.",
+        "data": {
+          "station": "Station"
+        }
+      },
+      "local_host": {
+        "title": "Connect the DTS Wi-Fi stick",
+        "description": "Home Assistant will verify the Wi-Fi stick belongs to {station}. Leave the address blank to search the local network.",
+        "data": {
+          "host": "DTS IP address or hostname",
+          "skip_local": "Continue without changing the Wi-Fi connection",
+          "remove_local": "Remove Wi-Fi connection for this station"
         }
       }
+    },
+    "error": {
+      "local_invalid_host": "Enter a private IPv4 address or a local hostname.",
+      "local_identity": "The DTS and cloud inventories must match a station with one supported HYT and no microinverters.",
+      "local_cannot_connect": "Could not read the DTS on TCP port 10081 or verify the cloud inventory. Check the address and whether Home Assistant can reach the stick.",
+      "local_not_found": "No matching DTS was found. Enter the stick's IPv4 address or hostname.",
+      "local_multiple": "Several addresses matched. Enter the IP address or hostname of the stick you want to use."
     }
   },
   "entity": {
@@ -147,6 +197,51 @@
       },
       "module_current": {
         "name": "Microinverter PV Current"
+      },
+      "local_battery_health": {
+        "name": "Battery Health (Wi-Fi)"
+      },
+      "local_battery_voltage": {
+        "name": "Battery Voltage (Wi-Fi)"
+      },
+      "local_battery_temperature_min": {
+        "name": "Minimum Battery Temperature (Wi-Fi)"
+      },
+      "local_battery_temperature_max": {
+        "name": "Maximum Battery Temperature (Wi-Fi)"
+      },
+      "local_battery_charge_energy": {
+        "name": "Battery Charge Energy (Wi-Fi)"
+      },
+      "local_battery_discharge_energy": {
+        "name": "Battery Discharge Energy (Wi-Fi)"
+      },
+      "local_battery_mode": {
+        "name": "Readback of Battery Mode (Wi-Fi)"
+      },
+      "local_battery_reserve_soc": {
+        "name": "Readback of Battery Reserve (Wi-Fi)"
+      },
+      "local_inverter_frequency": {
+        "name": "Inverter Frequency (Wi-Fi)"
+      },
+      "local_grid_reactive_power_l1": {
+        "name": "Grid Reactive Power L1 (Wi-Fi)"
+      },
+      "local_eps_voltage_l1": {
+        "name": "EPS Voltage L1 (Wi-Fi)"
+      },
+      "local_grid_reactive_power_l2": {
+        "name": "Grid Reactive Power L2 (Wi-Fi)"
+      },
+      "local_eps_voltage_l2": {
+        "name": "EPS Voltage L2 (Wi-Fi)"
+      },
+      "local_grid_reactive_power_l3": {
+        "name": "Grid Reactive Power L3 (Wi-Fi)"
+      },
+      "local_eps_voltage_l3": {
+        "name": "EPS Voltage L3 (Wi-Fi)"
       }
     },
     "select": {

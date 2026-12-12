@@ -5,6 +5,7 @@
     "@Philra94"
   ],
   "config_flow": true,
+  "dependencies": ["network"],
   "documentation": "https://github.com/Philra94/homeassistant-hoymiles-cloud",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
@@ -13,5 +14,5 @@
     "argon2-cffi>=21.3.0"
   ],
   "single_config_entry": false,
-  "version": "1.4.1rc1"
+  "version": "1.5.0rc1"
 }

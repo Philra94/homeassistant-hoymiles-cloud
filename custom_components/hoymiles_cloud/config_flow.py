@@ -7,6 +7,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components.network import async_get_adapters
 from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
@@ -23,13 +24,19 @@ from .const import (
     CONF_FETCH_ENERGY_FLOW,
     CONF_FETCH_EPS_PROFIT,
     CONF_FETCH_GRID_INDICATORS,
+    CONF_LOCAL_ENDPOINTS,
+    CONF_LOCAL_INTERVAL,
     DEFAULT_FETCH_ENERGY_FLOW,
     DEFAULT_FETCH_EPS_PROFIT,
     DEFAULT_FETCH_GRID_INDICATORS,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_LOCAL_INTERVAL,
+    MIN_LOCAL_INTERVAL,
     DOMAIN,
 )
 from .hoymiles_api import HoymilesAPI
+from .local_api import LocalDtsClient, LocalIdentityError, normalize_host
+from .local_discovery import discover_dts, discovery_hosts, known_neighbors
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,7 +60,95 @@ def _build_user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
-class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class _LocalSetup:
+    """Shared local configuration steps for new and existing accounts."""
+
+    async def async_step_local_station(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        stations = self._local_stations()
+        if user_input is not None:
+            self._local_station = user_input["station"]
+            return await self.async_step_local_host()
+        return self.async_show_form(
+            step_id="local_station",
+            data_schema=vol.Schema({
+                vol.Required("station", default=next(iter(stations))): vol.In(stations)
+            }),
+        )
+
+    async def async_step_local_host(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        sid = self._local_station
+        endpoints = dict(self._pending_options.get(CONF_LOCAL_ENDPOINTS, {}))
+        previous_host = endpoints.get(sid, {}).get("host", "")
+        host = previous_host
+        errors = {}
+        if user_input is not None:
+            if user_input.get("skip_local"):
+                return await self._finish_local_setup()
+            if user_input.get("remove_local"):
+                endpoints.pop(sid, None)
+                return await self._save_local_endpoints(endpoints)
+            host = user_input.get("host", "").strip()
+            if host:
+                try:
+                    host = normalize_host(host)
+                except ValueError:
+                    errors["host"] = "local_invalid_host"
+            if not errors:
+                try:
+                    inverter_sn = await self._async_local_inverter(sid)
+                    if host:
+                        endpoint = await LocalDtsClient(host).identify(inverter_sn)
+                    else:
+                        adapters = await async_get_adapters(self.hass)
+                        neighbors = await self.hass.async_add_executor_job(known_neighbors)
+                        found = await discover_dts(
+                            discovery_hosts(adapters), inverter_sn, neighbors=neighbors,
+                        )
+                        if len(found) != 1:
+                            errors["base"] = "local_multiple" if found else "local_not_found"
+                        else:
+                            endpoint = found[0]
+                    if not errors:
+                        endpoints[sid] = endpoint.as_options()
+                        return await self._save_local_endpoints(endpoints)
+                except LocalIdentityError:
+                    errors["base"] = "local_identity"
+                except Exception as err:
+                    _LOGGER.debug("Could not verify local DTS configuration: %s", type(err).__name__)
+                    errors["base"] = "local_cannot_connect"
+
+        schema = {
+            vol.Optional("host", default=host): str,
+            vol.Optional("skip_local", default=False): bool,
+        }
+        if previous_host:
+            schema[vol.Optional("remove_local", default=False)] = bool
+        return self.async_show_form(
+            step_id="local_host",
+            data_schema=vol.Schema(schema),
+            description_placeholders={"station": self._local_stations()[sid]},
+            errors=errors,
+        )
+
+    async def _async_local_inverter(self, sid: str) -> str:
+        # The station's DTU list can be empty for HYT. Match the inverter
+        # inventory instead and reject station totals that would be partial.
+        api = self._local_cloud_api()
+        inverters = await api.get_inverters(sid)
+        if len(inverters) != 1 or not str(inverters[0].get("model_no", "")).startswith("HYT-"):
+            raise LocalIdentityError("Expected one HYT inverter in cloud inventory")
+        microinverters = await api.get_microinverters_by_stations(sid)
+        inventory = api.device_fetch_status.get(f"{sid}:microinverters", {})
+        if microinverters or not inventory.get("ok") or inventory.get("count") != 0:
+            raise LocalIdentityError("Could not verify a station without microinverters")
+        return str(inverters[0].get("sn", ""))
+
+    async def _save_local_endpoints(self, endpoints: dict[str, Any]) -> FlowResult:
+        self._pending_options[CONF_LOCAL_ENDPOINTS] = endpoints
+        return await self._finish_local_setup()
+
+
+class ConfigFlow(_LocalSetup, config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Hoymiles Cloud."""
 
     VERSION = 1
@@ -63,6 +158,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._pending_entry_data: dict[str, Any] | None = None
         self._pending_station_names: list[str] = []
         self._pending_username: str | None = None
+        self._pending_options: dict[str, Any] = {
+            CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
+            CONF_FETCH_GRID_INDICATORS: DEFAULT_FETCH_GRID_INDICATORS,
+            CONF_FETCH_ENERGY_FLOW: DEFAULT_FETCH_ENERGY_FLOW,
+            CONF_FETCH_EPS_PROFIT: DEFAULT_FETCH_EPS_PROFIT,
+        }
 
     @staticmethod
     @callback
@@ -128,6 +229,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._pending_entry_data[CONF_APP_VERSION] = app_version
             self._pending_station_names = [item["name"] for item in station_metadata.values()]
             self._pending_username = username
+            self._setup_api = api
             return await self.async_step_confirm()
 
         except Exception as err:
@@ -141,25 +243,34 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_user()
 
         if user_input is not None:
-            await self.async_set_unique_id(self._pending_username)
-            self._abort_if_unique_id_configured()
-            return self.async_create_entry(
-                title=self._pending_username,
-                data=self._pending_entry_data,
-                options={
-                    CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
-                    CONF_FETCH_GRID_INDICATORS: DEFAULT_FETCH_GRID_INDICATORS,
-                    CONF_FETCH_ENERGY_FLOW: DEFAULT_FETCH_ENERGY_FLOW,
-                    CONF_FETCH_EPS_PROFIT: DEFAULT_FETCH_EPS_PROFIT,
-                },
-            )
+            if user_input.get("configure_local"):
+                await self.async_set_unique_id(self._pending_username)
+                self._abort_if_unique_id_configured()
+                return await self.async_step_local_station()
+            return await self._finish_local_setup()
 
         return self.async_show_form(
             step_id="confirm",
-            data_schema=vol.Schema({}),
+            data_schema=vol.Schema({vol.Optional("configure_local", default=False): bool}),
             description_placeholders={
                 "stations": ", ".join(self._pending_station_names),
             },
+        )
+
+    def _local_stations(self) -> dict[str, str]:
+        metadata = (self._pending_entry_data or {}).get("station_metadata", {})
+        return {key: value["name"] for key, value in metadata.items()}
+
+    def _local_cloud_api(self) -> HoymilesAPI:
+        return self._setup_api
+
+    async def _finish_local_setup(self) -> FlowResult:
+        await self.async_set_unique_id(self._pending_username)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=self._pending_username,
+            data=self._pending_entry_data,
+            options=self._pending_options,
         )
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
@@ -228,50 +339,75 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
-class OptionsFlowHandler(config_entries.OptionsFlow):
+class OptionsFlowHandler(_LocalSetup, config_entries.OptionsFlow):
     """Handle options flow for Hoymiles Cloud."""
 
     def __init__(self, config_entry) -> None:
         """Initialize options flow."""
-        self._config_entry = config_entry
+        self._entry = config_entry
+        self._pending_options = dict(config_entry.options)
+
+    def _local_stations(self) -> dict[str, str]:
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        return runtime.get("stations") or {
+            key: value["name"]
+            for key, value in self._entry.data.get("station_metadata", {}).items()
+        }
+
+    def _local_cloud_api(self) -> HoymilesAPI:
+        return self.hass.data[DOMAIN][self._entry.entry_id]["api"]
+
+    async def _finish_local_setup(self) -> FlowResult:
+        return self.async_create_entry(title="", data=self._pending_options)
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """Manage the options."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            configure_local = user_input.get("configure_local")
+            self._pending_options.update({
+                key: value for key, value in user_input.items() if key != "configure_local"
+            })
+            if configure_local and self._local_stations():
+                return await self.async_step_local_station()
+            return await self._finish_local_setup()
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    **({vol.Optional("configure_local", default=False): bool} if self._local_stations() else {}),
+                    vol.Required(
+                        CONF_LOCAL_INTERVAL,
+                        default=self._entry.options.get(CONF_LOCAL_INTERVAL, DEFAULT_LOCAL_INTERVAL),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=MIN_LOCAL_INTERVAL, max=3600)),
                     vol.Required(
                         CONF_SCAN_INTERVAL,
-                        default=self.config_entry.options.get(
+                        default=self._entry.options.get(
                             CONF_SCAN_INTERVAL,
                             DEFAULT_SCAN_INTERVAL,
                         ),
                     ): vol.All(vol.Coerce(int), vol.Range(min=30, max=3600)),
                     vol.Required(
                         CONF_FAST_POLLING,
-                        default=self.config_entry.options.get(CONF_FAST_POLLING, DEFAULT_FAST_POLLING),
+                        default=self._entry.options.get(CONF_FAST_POLLING, DEFAULT_FAST_POLLING),
                     ): bool,
                     vol.Required(
                         CONF_FETCH_GRID_INDICATORS,
-                        default=self.config_entry.options.get(
+                        default=self._entry.options.get(
                             CONF_FETCH_GRID_INDICATORS,
                             DEFAULT_FETCH_GRID_INDICATORS,
                         ),
                     ): bool,
                     vol.Required(
                         CONF_FETCH_ENERGY_FLOW,
-                        default=self.config_entry.options.get(
+                        default=self._entry.options.get(
                             CONF_FETCH_ENERGY_FLOW,
                             DEFAULT_FETCH_ENERGY_FLOW,
                         ),
                     ): bool,
                     vol.Required(
                         CONF_FETCH_EPS_PROFIT,
-                        default=self.config_entry.options.get(
+                        default=self._entry.options.get(
                             CONF_FETCH_EPS_PROFIT,
                             DEFAULT_FETCH_EPS_PROFIT,
                         ),

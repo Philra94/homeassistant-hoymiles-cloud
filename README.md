@@ -2,6 +2,13 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
+## Release candidate 1.5.0rc1
+
+This prerelease adds optional local readings for HYT hybrid inverters with a
+compatible DTS Wi-Fi stick. Select version `1.5.0rc1` in HACS with prereleases
+enabled, then restart Home Assistant. See [Local HYT readings](#local-hyt-readings)
+for setup and supported measurements.
+
 ## Bugfix candidate 1.4.1rc1
 
 [1.4.1rc1](docs/release-1.4.1rc1.md) reports failed battery-mode actions to Home
@@ -127,6 +134,36 @@ The integration currently auto-tries multiple authentication strategies:
 - legacy v0 login fallback
 
 If Hoymiles rejects an account with a more specific message, the config flow should now surface that reason instead of only showing a generic authentication failure.
+
+### Local HYT readings
+
+1. In Home Assistant, open **Settings → Devices & services → Hoymiles Cloud →
+   Configure** and enable **Set up, change, or remove local HYT readings**. For a
+   new installation, select **Set up local HYT readings** after signing in.
+2. Select your station. Leave the address blank to search the local IPv4 network,
+   or enter the DTS IP address or local hostname. Home Assistant must be able to
+   reach the stick on TCP port `10081`. If Home Assistant runs on a different
+   subnet or inside a bridged container, enter the address manually.
+3. Keep the 120-second default to start. The stick refreshes its measurements
+   independently of Home Assistant. Shorter polling intervals may interfere
+   with cloud uploads on some firmware versions.
+
+The integration verifies the inverter serial against the selected cloud
+station. This candidate supports stations with one HYT inverter and no
+microinverters. It was tested with a DTS-WIFI-G1 (firmware V02.00.15) and a
+HYT-12.0HV-EUG1. The connection uses the Hoymiles local TCP protocol on port
+`10081`.
+
+Fresh Wi-Fi readings take precedence for PV, battery, grid and household power,
+battery state of charge, per-string PV and supported grid phase metrics. When
+a local value expires or is missing, its existing entity uses the available
+cloud reading. Device-dependent Wi-Fi sensors include battery health, voltage,
+temperature limits, charge and discharge energy, current battery mode and
+reserve, inverter frequency, reactive power and EPS voltages.
+
+The cloud account is still used for setup, history, energy statistics and
+controls. To turn off Wi-Fi readings, open the same setup options and select
+**Remove Wi-Fi connection for this station**.
 
 ## Usage
 

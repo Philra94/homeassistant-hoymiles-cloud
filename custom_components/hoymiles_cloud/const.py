@@ -3,6 +3,10 @@
 DOMAIN = "hoymiles_cloud"
 
 CONF_FAST_POLLING = "fast_polling"
+CONF_LOCAL_ENDPOINTS = "local_endpoints"
+CONF_LOCAL_INTERVAL = "local_interval"
+DEFAULT_LOCAL_INTERVAL = 120
+MIN_LOCAL_INTERVAL = 10
 DEFAULT_FAST_POLLING = False
 
 # Storage constants
