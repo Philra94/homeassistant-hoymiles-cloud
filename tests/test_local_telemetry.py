@@ -119,7 +119,10 @@ def test_freshness_zero_and_station_isolation():
     poller = polling.LocalPoller({"a": ENDPOINT}, 120, lambda: None)
     poller.telemetry["a"] = polling.LocalSample(NOW, 50, {"pv_power": 0})
     poller.settings["a"] = polling.LocalSample(NOW, 70, {"local_battery_mode": 1})
-    stations = {"a": {"devices": {"inverters": [{"sn": ENDPOINT.inverter_sn}]}}, "b": {}}
+    devices = {"inverters": [{"sn": ENDPOINT.inverter_sn}]}
+    stations = {"a": {"devices": devices}, "b": {}}
+    assert "local_telemetry" not in poller.attach(stations)["a"]
+    devices["microinverters_confirmed_absent"] = True
     combined = poller.attach(stations)
     assert polling.local_value(combined["a"], "pv_power", 49) == 0
     assert polling.local_value(combined["a"], "pv_power", 50) is None

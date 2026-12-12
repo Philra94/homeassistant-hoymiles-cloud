@@ -15,6 +15,7 @@ class DeviceInventory:
     batteries: list[dict[str, Any]] = field(default_factory=list)
     meters: list[dict[str, Any]] = field(default_factory=list)
     microinverters: dict[str, dict[str, Any]] = field(default_factory=dict)
+    microinverters_confirmed_absent: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""

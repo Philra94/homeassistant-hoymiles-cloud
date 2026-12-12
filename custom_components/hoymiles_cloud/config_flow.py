@@ -41,6 +41,10 @@ from .local_discovery import discover_dts, discovery_hosts, known_neighbors
 _LOGGER = logging.getLogger(__name__)
 
 
+class _LocalEntryUnavailable(Exception):
+    """Local setup needs a loaded entry to verify the cloud inventory."""
+
+
 def _build_user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     """Return the config-flow schema for user credentials."""
     defaults = defaults or {}
@@ -111,6 +115,8 @@ class _LocalSetup:
                     if not errors:
                         endpoints[sid] = endpoint.as_options()
                         return await self._save_local_endpoints(endpoints)
+                except _LocalEntryUnavailable:
+                    errors["base"] = "local_entry_not_loaded"
                 except LocalIdentityError:
                     errors["base"] = "local_identity"
                 except Exception as err:
@@ -355,7 +361,11 @@ class OptionsFlowHandler(_LocalSetup, config_entries.OptionsFlow):
         }
 
     def _local_cloud_api(self) -> HoymilesAPI:
-        return self.hass.data[DOMAIN][self._entry.entry_id]["api"]
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        api = runtime.get("api")
+        if api is None:
+            raise _LocalEntryUnavailable
+        return api
 
     async def _finish_local_setup(self) -> FlowResult:
         return self.async_create_entry(title="", data=self._pending_options)

@@ -30,6 +30,8 @@ from custom_components.hoymiles_cloud import (  # noqa: E402
 from custom_components.hoymiles_cloud import config_flow  # noqa: E402
 from custom_components.hoymiles_cloud.const import DOMAIN  # noqa: E402
 from custom_components.hoymiles_cloud.hoymiles_api import LiveDataAuthError  # noqa: E402
+from custom_components.hoymiles_cloud.local_api import LocalEndpoint  # noqa: E402
+from custom_components.hoymiles_cloud.local_polling import LocalPoller, LocalSample, local_value  # noqa: E402
 
 
 class FakeAPI:
@@ -52,6 +54,8 @@ class FakeAPI:
     def __init__(self, session, username, password):
         self.username = username
         self.password = password
+        self.device_fetch_status = {}
+        self.denied_microinverter_station = None
 
     def configure_auth(self, **kwargs):
         pass
@@ -83,11 +87,16 @@ class FakeAPI:
         return {"con": 1, "es": {"sp": 0}, "icon": {"pile": 1}}
 
     async def get_microinverters_by_stations(self, station_id):
-        if not self.fast_polling and station_id != "station-b":
+        status_key = f"{station_id}:microinverters"
+        if station_id == self.denied_microinverter_station:
+            self.device_fetch_status[status_key] = {"ok": False}
             return {}
-        micros = {"a": {"sn": "micro-a", "id": 1, "rule": {"port": 2}}}
+        micros = {}
+        if self.fast_polling or station_id == "station-b":
+            micros["a"] = {"sn": "micro-a", "id": 1, "rule": {"port": 2}}
         if station_id == "station-b":
             micros["b"] = {"sn": "micro-b", "id": 2, "rule": {"port": 4}}
+        self.device_fetch_status[status_key] = {"ok": True, "count": len(micros)}
         return micros
 
     async def get_burst_data(self, station_id, *, serials=None):
@@ -123,7 +132,10 @@ class FakeAPI:
 
 def make_entry(username: str = "smoke@example.test") -> ConfigEntry:
     return ConfigEntry(
-        data={"username": username, "password": "good"},
+        data={
+            "username": username, "password": "good",
+            "station_metadata": {"station-a": {"name": "A"}},
+        },
         discovery_keys={}, domain=DOMAIN, minor_version=1, options={"fast_polling": FakeAPI.fast_polling},
         source="user", title="Smoke", unique_id=username, version=1,
         subentries_data=[],
@@ -207,6 +219,18 @@ async def main() -> None:
         assert defaults["fast_polling"] is FakeAPI.fast_polling
         changed = await options.async_step_init({**defaults, "fast_polling": not FakeAPI.fast_polling})
         assert changed["data"]["fast_polling"] is not FakeAPI.fast_polling
+
+        unloaded_options = config_flow.OptionsFlowHandler(entry)
+        unloaded_options.hass, unloaded_options.handler = hass, entry.entry_id
+        form = await unloaded_options.async_step_init({"configure_local": True})
+        assert form["step_id"] == "local_station"
+        form = await unloaded_options.async_step_local_station({"station": "station-a"})
+        assert form["step_id"] == "local_host"
+        with patch.object(config_flow, "LocalDtsClient") as client:
+            form = await unloaded_options.async_step_local_host({"host": "192.168.10.8"})
+            assert form["errors"] == {"base": "local_entry_not_loaded"}
+            client.assert_not_called()
+
         entities: dict[str, list] = {}
         reauth_requests: list[str] = []
 
@@ -424,6 +448,37 @@ async def main() -> None:
             assert not coordinator.last_update_success, "auth failure did not fail the coordinator"
             assert reauth_requests, "HA did not request reauthentication"
             FakeAPI.auth_failure = False
+
+            api = runtime["api"]
+            previous_micros = coordinator.data["station-b"]["devices"]["microinverters"]
+            assert previous_micros
+            with patch("custom_components.hoymiles_cloud.DEFAULT_STATIC_REFRESH_INTERVAL", 0):
+                with patch.object(api, "get_microinverters_by_stations", side_effect=TimeoutError):
+                    await coordinator.async_refresh()
+                assert coordinator.data["station-b"]["devices"]["microinverters"] == previous_micros
+
+                api.denied_microinverter_station = "station-b"
+                await coordinator.async_refresh()
+                devices = coordinator.data["station-b"]["devices"]
+                assert devices["microinverters"] == previous_micros
+                assert not devices["microinverters_confirmed_absent"]
+
+                runtime["static_station_cache"].pop("station-b")
+                await coordinator.async_refresh()
+                devices = coordinator.data["station-b"]["devices"]
+                assert devices["microinverters"] == {}
+                assert not devices["microinverters_confirmed_absent"]
+
+                api.denied_microinverter_station = "station-a" if not FakeAPI.fast_polling else None
+                endpoint = LocalEndpoint("192.168.10.8", "430100000000", "214400000000", 2)
+                with patch.object(api, "get_inverters", return_value=[{"sn": endpoint.inverter_sn}]):
+                    await coordinator.async_refresh()
+                assert coordinator.data["station-b"]["devices"]["microinverters"] == previous_micros
+                if not FakeAPI.fast_polling:
+                    local = LocalPoller({"station-a": endpoint}, 120, lambda: None)
+                    local.telemetry["station-a"] = LocalSample(1000, 130, {"pv_power": 42})
+                    attached = local.attach(coordinator.data)["station-a"]
+                    assert local_value(attached, "pv_power", now=100) == 42
 
             assert await async_unload_entry(hass, entry)
             assert entry.entry_id not in hass.data[DOMAIN]

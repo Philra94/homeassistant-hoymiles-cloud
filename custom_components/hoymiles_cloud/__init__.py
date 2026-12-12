@@ -618,12 +618,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if station_info.get("name"):
             stations[station_id] = str(station_info["name"])
         old_devices = previous.get("devices", {})
+        microinverters = results["microinverters"]
+        micro_status = api.device_fetch_status.get(f"{station_id}:microinverters", {})
+        # Hoymiles returns an empty dict for a refused inventory request too.
+        if micro_status.get("ok") is False:
+            microinverters = None
         devices = DeviceInventory(
             dtus=results["dtus"] if results["dtus"] is not None else old_devices.get("dtus", []),
             inverters=results["inverters"] if results["inverters"] is not None else old_devices.get("inverters", []),
             batteries=results["batteries"] if results["batteries"] is not None else old_devices.get("batteries", []),
             meters=results["meters"] if results["meters"] is not None else old_devices.get("meters", []),
-            microinverters=results["microinverters"] if results["microinverters"] is not None else old_devices.get("microinverters", {}),
+            microinverters=microinverters if microinverters is not None else old_devices.get("microinverters", {}),
+            microinverters_confirmed_absent=(
+                old_devices.get("microinverters_confirmed_absent", False)
+                if microinverters is None
+                else not microinverters and micro_status.get("ok") is True and micro_status.get("count") == 0
+            ),
         ).as_dict()
         def keep(name: str, wrapper: Any = None) -> dict[str, Any]:
             value = results[name]

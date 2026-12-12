@@ -90,7 +90,8 @@ class LocalPoller:
         devices = station.get("devices") or {}
         inverters = devices.get("inverters") or []
         return (
-            not devices.get("microinverters")
+            devices.get("microinverters_confirmed_absent") is True
+            and not devices.get("microinverters")
             and len(inverters) == 1
             and str(inverters[0].get("sn", "")).lower() == endpoint.inverter_sn
         )

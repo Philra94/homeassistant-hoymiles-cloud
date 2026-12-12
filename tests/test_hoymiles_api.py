@@ -139,6 +139,27 @@ def test_get_stations_paginates_all_pages() -> None:
     assert stations == {"1": "Roof", "2": "Garage", "3": "Shed"}
 
 
+def test_microinverter_inventory_distinguishes_empty_from_denied(monkeypatch) -> None:
+    session = FakeSession([
+        {"status": "0", "message": "success", "data": {"total": 0, "list": []}},
+        {"status": "3", "message": "No Permission.", "data": None},
+    ])
+    api = HoymilesAPI(session, "user@example.com", "secret")
+    api._token = "token"
+    monkeypatch.setattr(api, "is_token_expired", lambda: False)
+
+    async def check_inventory():
+        assert await api.get_microinverters_by_stations("123") == {}
+        status = api.device_fetch_status["123:microinverters"]
+        assert status["ok"] is True and status["count"] == 0
+
+        assert await api.get_microinverters_by_stations("123") == {}
+        status = api.device_fetch_status["123:microinverters"]
+        assert status["ok"] is False and "count" not in status
+
+    asyncio.run(check_inventory())
+
+
 def test_get_battery_settings_permission_denied_returns_capabilities() -> None:
     """Permission errors should not be converted into fake mode defaults."""
     api = HoymilesAPI(

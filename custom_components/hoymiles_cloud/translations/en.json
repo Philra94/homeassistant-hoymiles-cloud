@@ -118,6 +118,7 @@
       }
     },
     "error": {
+      "local_entry_not_loaded": "Hoymiles Cloud must be loaded before you can set up local readings. Resolve the integration's setup error, then try again.",
       "local_invalid_host": "Enter a private IPv4 address or a local hostname.",
       "local_identity": "The DTS and cloud inventories must match a station with one supported HYT and no microinverters.",
       "local_cannot_connect": "Could not read the DTS on TCP port 10081 or verify the cloud inventory. Check the address and whether Home Assistant can reach the stick.",

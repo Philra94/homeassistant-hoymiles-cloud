@@ -2,12 +2,16 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
-## Release candidate 1.5.0rc1
+## Release candidate 1.5.0rc2
 
 This prerelease adds optional local readings for HYT hybrid inverters with a
-compatible DTS Wi-Fi stick. Select version `1.5.0rc1` in HACS with prereleases
+compatible DTS Wi-Fi stick. Select version `1.5.0rc2` in HACS with prereleases
 enabled, then restart Home Assistant. See [Local HYT readings](#local-hyt-readings)
 for setup and supported measurements.
+
+This candidate keeps the last verified microinverter inventory when a cloud
+request is refused, and explains when Home Assistant must load the integration
+before a Wi-Fi connection can be set up.
 
 ## Bugfix candidate 1.4.1rc1
 
