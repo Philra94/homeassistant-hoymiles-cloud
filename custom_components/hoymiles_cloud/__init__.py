@@ -29,10 +29,14 @@ from .const import (
     CONF_FETCH_ENERGY_FLOW,
     CONF_FETCH_EPS_PROFIT,
     CONF_FETCH_GRID_INDICATORS,
+    CONF_LOCAL_ENDPOINTS,
+    CONF_LOCAL_INTERVAL,
     DEFAULT_FETCH_ENERGY_FLOW,
     DEFAULT_FETCH_EPS_PROFIT,
     DEFAULT_FETCH_GRID_INDICATORS,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_LOCAL_INTERVAL,
+    MIN_LOCAL_INTERVAL,
     DEFAULT_STATIC_REFRESH_INTERVAL,
     DOMAIN,
     MODULE_DATA_CACHE_INTERVAL,
@@ -58,6 +62,8 @@ from .data import (
     update_schedule_editor_draft,
 )
 from .hoymiles_api import HoymilesAPI, LiveDataAuthError
+from .local_api import LocalEndpoint
+from .local_polling import LocalPoller
 from .models import AIStatus, DeviceInventory, EPSProfit, EnergyFlow, FirmwareStatus, SettingRules, StationData
 from .storage import entry_storage_key, migrate_legacy_stations
 
@@ -467,6 +473,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
     fast_polling = entry.options.get(CONF_FAST_POLLING, DEFAULT_FAST_POLLING)
     burst_poller: BurstPoller | None = None
+    local_poller: LocalPoller | None = None
     auth_mode = entry.data.get(CONF_AUTH_MODE, AUTH_MODE_AUTO)
     app_version = entry.data.get(CONF_APP_VERSION)
     fetch_grid_indicators = entry.options.get(
@@ -611,12 +618,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if station_info.get("name"):
             stations[station_id] = str(station_info["name"])
         old_devices = previous.get("devices", {})
+        microinverters = results["microinverters"]
+        micro_status = api.device_fetch_status.get(f"{station_id}:microinverters", {})
+        # Hoymiles returns an empty dict for a refused inventory request too.
+        if micro_status.get("ok") is False:
+            microinverters = None
         devices = DeviceInventory(
             dtus=results["dtus"] if results["dtus"] is not None else old_devices.get("dtus", []),
             inverters=results["inverters"] if results["inverters"] is not None else old_devices.get("inverters", []),
             batteries=results["batteries"] if results["batteries"] is not None else old_devices.get("batteries", []),
             meters=results["meters"] if results["meters"] is not None else old_devices.get("meters", []),
-            microinverters=results["microinverters"] if results["microinverters"] is not None else old_devices.get("microinverters", {}),
+            microinverters=microinverters if microinverters is not None else old_devices.get("microinverters", {}),
+            microinverters_confirmed_absent=(
+                old_devices.get("microinverters_confirmed_absent", False)
+                if microinverters is None
+                else not microinverters and micro_status.get("ok") is True and micro_status.get("count") == 0
+            ),
         ).as_dict()
         def keep(name: str, wrapper: Any = None) -> dict[str, Any]:
             value = results[name]
@@ -826,7 +843,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await store.async_save(stored_data)
         if not any(item.get("telemetry_available") for item in refreshed.values()):
             raise UpdateFailed("No station telemetry could be refreshed")
-        return attach_burst(refreshed)
+        return attach_live_samples(refreshed)
 
     def attach_burst(payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """Overlay the latest samples after slow I/O completes, never before it."""
@@ -841,6 +858,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # and connection validation in the burst selector.
             merged[sid]["live_data"] = sample.data if sample else {}
         return merged
+
+    def attach_live_samples(payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        with_burst = attach_burst(payloads)
+        return local_poller.attach(with_burst) if local_poller else with_burst
+
+    def publish_live_samples() -> None:
+        if coordinator.data:
+            coordinator.data = attach_live_samples(coordinator.data)
+            # Notify without restarting the regular cloud refresh timer.
+            coordinator.async_update_listeners()
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -1006,21 +1033,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await _async_register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    if fast_polling:
-        def publish_burst() -> None:
-            if coordinator.data:
-                coordinator.data = attach_burst(coordinator.data)
-                # async_set_updated_data resets the slow refresh timer. Frequent
-                # burst samples would postpone inventory/energy updates forever.
-                coordinator.async_update_listeners()
+    endpoints = {}
+    for sid, endpoint in entry.options.get(CONF_LOCAL_ENDPOINTS, {}).items():
+        if sid in stations:
+            try:
+                endpoints[sid] = LocalEndpoint.from_options(endpoint)
+            except (KeyError, TypeError, ValueError):
+                _LOGGER.warning("Ignoring invalid saved DTS configuration")
+    if endpoints:
+        interval = entry.options.get(CONF_LOCAL_INTERVAL, DEFAULT_LOCAL_INTERVAL)
+        if not isinstance(interval, int) or not MIN_LOCAL_INTERVAL <= interval <= 3600:
+            interval = DEFAULT_LOCAL_INTERVAL
+        local_poller = LocalPoller(
+            endpoints, interval, publish_live_samples
+        )
+        hass.data[DOMAIN][entry.entry_id]["local_poller"] = local_poller
+        publish_live_samples()
+        local_poller.start()
 
+        async def stop_local_on_shutdown(event) -> None:
+            await local_poller.stop()
+
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop_local_on_shutdown))
+
+    if fast_polling:
         def burst_auth_failed() -> None:
             coordinator.last_update_success = False
             entry.async_start_reauth_if_available(hass)
 
-        burst_poller = BurstPoller(api, lambda: coordinator.data or {}, publish_burst, burst_auth_failed)
+        burst_poller = BurstPoller(api, lambda: coordinator.data or {}, publish_live_samples, burst_auth_failed)
         hass.data[DOMAIN][entry.entry_id]["burst_poller"] = burst_poller
-        publish_burst()
+        publish_live_samples()
         burst_poller.start()
 
         async def stop_burst_on_shutdown(event) -> None:
@@ -1043,8 +1086,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         runtime = hass.data[DOMAIN].get(entry.entry_id, {})
-        if poller := runtime.get("burst_poller"):
-            await poller.stop()
+        for name in ("burst_poller", "local_poller"):
+            if poller := runtime.get(name):
+                await poller.stop()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         await _async_unregister_services(hass)
     return unload_ok

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
+import time
 from typing import Any
 
 try:
@@ -29,12 +30,13 @@ except ImportError:  # pragma: no cover - enables pure unit tests without Home A
         return _redact(data)
 
 from .burst import Sample
-from .const import CONF_APP_VERSION, CONF_AUTH_MODE, DOMAIN
+from .const import CONF_APP_VERSION, CONF_AUTH_MODE, CONF_LOCAL_ENDPOINTS, DOMAIN
 from .data import (
     get_allowed_battery_modes,
     get_backend_modes,
     get_supported_modes,
 )
+from .local_polling import LocalSample
 
 REDACT_KEYS = {
     "ak",
@@ -157,6 +159,7 @@ def _redact_schedule_shapes(value: Any) -> Any:
 def _station_summary(station_data: dict[str, Any]) -> dict[str, Any]:
     """Return a concise station diagnostics summary."""
     devices = station_data.get("devices", {})
+    now = time.monotonic()
     return {
         "station_info": {
             key: ("**REDACTED**" if key == "name" else value)
@@ -190,6 +193,16 @@ def _station_summary(station_data: dict[str, Any]) -> dict[str, Any]:
                     "schema": [key for key in ("es", "power", "mis") if key in sample.data]}
             for scope, sample in station_data.get("burst", {}).items()
             if isinstance(sample, Sample)
+        },
+        "wlan": {
+            kind: {
+                "timestamp": sample.timestamp,
+                "fresh": sample.current(now),
+                "measurements": sorted(sample.values),
+            } if isinstance(sample, LocalSample) else None
+            for kind in ("local_telemetry", "local_settings")
+            if kind in station_data
+            for sample in (station_data[kind],)
         },
         "pv_indicators": station_data.get("pv_indicators", {}),
         "grid_indicators": station_data.get("grid_indicators", {}),
@@ -232,7 +245,8 @@ async def async_get_config_entry_diagnostics(
             "title": entry.title,
             "auth_mode": entry.data.get(CONF_AUTH_MODE),
             "app_version": entry.data.get(CONF_APP_VERSION),
-            "options": dict(entry.options),
+            "options": {key: value for key, value in entry.options.items() if key != CONF_LOCAL_ENDPOINTS},
+            "wlan_station_count": len(entry.options.get(CONF_LOCAL_ENDPOINTS, {})),
         },
         "auth": {
             "selected_mode": entry.data.get(CONF_AUTH_MODE),

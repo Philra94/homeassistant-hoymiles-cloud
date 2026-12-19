@@ -23,6 +23,7 @@ from .discovery import register_discovery
 from .const import DOMAIN
 from .data import get_grid_connected, is_battery_charging
 from .device import build_primary_battery_device_info, build_station_device_info
+from .local_polling import local_value
 
 
 def get_station_data(coordinator: DataUpdateCoordinator, station_id: str) -> dict[str, Any]:
@@ -50,7 +51,10 @@ DESCRIPTIONS: list[HoymilesBinarySensorDescription] = [
         name="Battery Charging",
         device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
         value_fn=is_battery_charging,
-        exists_fn=lambda data: bool(data.get("capabilities", {}).get("battery_telemetry")),
+        exists_fn=lambda data: (
+            local_value(data, "battery_power") is not None
+            or bool(data.get("capabilities", {}).get("battery_telemetry"))
+        ),
         device_info_fn=lambda sid, name, data: build_primary_battery_device_info(sid, name, data),
     ),
     HoymilesBinarySensorDescription(
@@ -142,7 +146,12 @@ class HoymilesBinarySensor(CoordinatorEntity, BinarySensorEntity):
         """Return whether the binary sensor is on, or None when unknown."""
         if not self.entity_description.value_fn:
             return None
-        value = self.entity_description.value_fn(self._get_station_data())
+        station_data = self._get_station_data()
+        if self.entity_description.key == "battery_charging":
+            power = local_value(station_data, "battery_power")
+            if power is not None:
+                return power < 0 if power != 0 else None
+        value = self.entity_description.value_fn(station_data)
         if value is None:
             return None
         return bool(value)
@@ -150,13 +159,19 @@ class HoymilesBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def available(self) -> bool:
         """Return whether the entity is available."""
+        station_data = self._get_station_data()
+        if (
+            self.entity_description.key == "battery_charging"
+            and local_value(station_data, "battery_power") is not None
+        ):
+            return True
         if not self.coordinator.last_update_success:
             return False
         if (
             self.entity_description.key in {"battery_charging", "grid_connected"}
-            and self._get_station_data().get("telemetry_available") is False
+            and station_data.get("telemetry_available") is False
         ):
             return False
         if self.entity_description.exists_fn:
-            return self.entity_description.exists_fn(self._get_station_data())
+            return self.entity_description.exists_fn(station_data)
         return True
