@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import time
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntries, ConfigEntryState, current_entry
@@ -281,6 +282,37 @@ async def main() -> None:
                 for suffix in ("energy_today", "month", "year", "total"):
                     entity = next(e for e in entities["sensor"] if e.unique_id == f"{DOMAIN}_station-a_grid_{direction}_{suffix}")
                     assert entity.native_value == expected
+            station["real_time_data"] = saved_real
+
+            # Fresh local power must win over the older cloud charging state.
+            from custom_components.hoymiles_cloud.binary_sensor import (
+                DESCRIPTIONS,
+                HoymilesBinarySensor,
+            )
+
+            charging_description = next(d for d in DESCRIPTIONS if d.key == "battery_charging")
+            charging = HoymilesBinarySensor(coordinator, "station-a", "A", charging_description)
+            station["real_time_data"] = {"reflux_station_data": {"flows": [{"in": 10}]}}
+            saved_capabilities = station["capabilities"]
+            station["capabilities"] = {**saved_capabilities, "battery_telemetry": True}
+            with patch(
+                "custom_components.hoymiles_cloud.local_polling.time",
+                SimpleNamespace(monotonic=lambda: 100),
+            ):
+                for power, expected in ((300, False), (-300, True), (0, None)):
+                    station["local_telemetry"] = LocalSample(1000, 130, {"battery_power": power})
+                    assert charging.available and charging.is_on is expected
+                station["local_telemetry"] = LocalSample(1000, 99, {"battery_power": 300})
+                assert charging.available and charging.is_on is True
+
+                station["local_telemetry"] = LocalSample(1000, 130, {"battery_power": -300})
+                station["capabilities"] = {**saved_capabilities, "battery_telemetry": False}
+                coordinator.last_update_success = False
+                assert charging_description.exists_fn(station)
+                assert charging.available and charging.is_on is True
+                coordinator.last_update_success = True
+            station.pop("local_telemetry")
+            station["capabilities"] = saved_capabilities
             station["real_time_data"] = saved_real
 
             module_voltage = next(e for e in entities["sensor"] if e.unique_id == f"{DOMAIN}_station-b_micro_micro-b_pv4_v")
