@@ -91,10 +91,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             authenticated = await api.authenticate()
             if not authenticated:
                 _LOGGER.error(
-                    "Hoymiles authentication rejected via %s: %s - %s (%s)",
+                    "Hoymiles authentication rejected via %s: %s (%s)",
                     api.last_auth_attempt,
-                    api.last_auth_status,
-                    api.last_auth_message,
+                    api.last_auth_error_key,
                     api.last_auth_attempt_summary,
                 )
                 errors["base"] = auth_error_to_config_error(api.last_auth_error_key)
@@ -131,7 +130,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_confirm()
 
         except Exception as err:
-            _LOGGER.error("Error connecting to Hoymiles API: %s", err)
+            _LOGGER.error("Error connecting to Hoymiles API: %s", type(err).__name__)
             errors["base"] = "cannot_connect"
             return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
@@ -200,7 +199,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 elif not authenticated:
                     errors["base"] = auth_error_to_config_error(api.last_auth_error_key)
             except Exception as err:
-                _LOGGER.debug("Reauthentication failed: %s", err)
+                _LOGGER.debug("Reauthentication failed: %s", type(err).__name__)
                 errors["base"] = "cannot_connect"
             if not errors:
                 for other in self.hass.config_entries.async_entries(DOMAIN):

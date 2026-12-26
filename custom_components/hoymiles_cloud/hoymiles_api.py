@@ -838,20 +838,12 @@ class HoymilesAPI:
 
         nonce = pre_data.get("n")
         if not nonce:
-            _LOGGER.debug(
-                "Hoymiles pre-insp returned keys %s for %s",
-                sorted(pre_data.keys()),
-                method_name,
-            )
             return self._record_auth_failure(
                 AuthAttempt(
                     method=method_name,
                     client_profile=client_profile,
                     success=False,
-                    message=(
-                        "Argon2 pre-inspection returned incomplete data "
-                        f"(keys: {sorted(pre_data.keys())})"
-                    ),
+                    message="Incomplete pre-inspection response",
                     app_version=app_version,
                 )
             )
@@ -1010,7 +1002,7 @@ class HoymilesAPI:
             else:
                 unsalted_candidates = self._build_unsalted_v3_candidates()
         except Exception as e:
-            _LOGGER.debug("Modern v3 hashing failed: %s", e)
+            _LOGGER.debug("Modern v3 hashing failed: %s", type(e).__name__)
             return self._record_auth_failure(
                 AuthAttempt(
                     method=method_name,
@@ -1133,20 +1125,17 @@ class HoymilesAPI:
             self._last_auth_message = None
             self._last_auth_error_key = None
             self._last_auth_attempt = None
-            self._last_auth_attempts = []
+            attempts: list[AuthAttempt] = []
+            self._last_auth_attempts = attempts
             self._active_client_profile = CLIENT_PROFILE_WEB
             self._active_app_version = None
 
-            attempts: list[AuthAttempt] = []
             for attempt_mode, client_profile in self._build_auth_attempts(selected_auth_mode):
                 if attempt_mode == AUTH_MODE_LEGACY_V0:
                     attempt = await self._authenticate_legacy()
                 else:
                     attempt = await self._authenticate_v3(client_profile=client_profile)
                 attempts.append(attempt)
-
-            self._last_auth_attempts = attempts
-            for attempt in attempts:
                 if attempt.success:
                     return self._record_auth_success(attempt)
 
@@ -1161,7 +1150,7 @@ class HoymilesAPI:
         except HoymilesConnectionError:
             raise
         except Exception as e:
-            _LOGGER.error("Error during authentication: %s", e)
+            _LOGGER.error("Error during authentication: %s", type(e).__name__)
             raise
 
     async def get_current_user(self) -> Dict[str, Any]:
@@ -1178,17 +1167,13 @@ class HoymilesAPI:
             ) as response:
                 resp = await response.json()
         except Exception as e:
-            _LOGGER.error("Error getting current user: %s", e)
+            _LOGGER.error("Error getting current user: %s", type(e).__name__)
             raise
 
         if resp.get("status") == "0" and resp.get("message") == "success":
             return resp.get("data", {})
 
-        _LOGGER.error(
-            "Failed to get current user: %s - %s",
-            resp.get("status"),
-            resp.get("message"),
-        )
+        _LOGGER.error("Failed to get current user")
         return {}
 
     async def get_stations(self) -> Dict[str, str]:
@@ -1216,11 +1201,7 @@ class HoymilesAPI:
                     resp = json.loads(resp_text)
 
                 if resp.get("status") != "0" or resp.get("message") != "success":
-                    _LOGGER.error(
-                        "Failed to get stations: %s - %s",
-                        resp.get("status"),
-                        resp.get("message"),
-                    )
+                    _LOGGER.error("Failed to get stations")
                     return {}
 
                 payload = resp.get("data", {})
@@ -1249,7 +1230,7 @@ class HoymilesAPI:
             _LOGGER.debug("Cloud response received; payload omitted for privacy")
             return stations
         except Exception as e:
-            _LOGGER.error("Error getting stations: %s", e)
+            _LOGGER.error("Error getting stations: %s", type(e).__name__)
             raise
 
     async def get_station_details(self, station_id: str) -> dict[str, Any]:

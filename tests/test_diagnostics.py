@@ -21,8 +21,7 @@ class FakeAPI:
 
     auth_method = "home_v3:sha256_v3"
     last_auth_attempt = "home_v3"
-    last_auth_status = None
-    last_auth_message = None
+    last_auth_error_key = None
     last_auth_attempt_summary = "home_v3[home/2.8.0] (sha256_v3) -> ok"
 
 
@@ -172,8 +171,7 @@ def test_diagnostics_include_device_fetch_status() -> None:
     api = SimpleNamespace(
         auth_method="home_v3",
         last_auth_attempt="home_v3",
-        last_auth_status=None,
-        last_auth_message=None,
+        last_auth_error_key=None,
         last_auth_attempt_summary="ok",
         device_fetch_status={
             "123:inverters": {
@@ -240,3 +238,12 @@ def test_diagnostics_redacts_cloud_keys_and_private_local_values():
         assert private not in encoded
     assert result["coordinator"]["stations"]["station_1"]["real_time_data"]["power"] == 42
     assert payload["station_info"]["ak"] == "SYNTHETIC-KEY"
+
+
+def test_login_diagnostics_only_report_normalized_errors():
+    api = FakeAPI()
+    api.last_auth_status = api.last_auth_message = "SYNTHETIC_ECHO"
+    api.last_auth_error_key = "app_update_required"
+    auth = _diagnostics_for({}, api=api)["auth"]
+    assert "SYNTHETIC_ECHO" not in str(auth)
+    assert auth["last_auth_error"] == "app_update_required"

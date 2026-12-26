@@ -2,11 +2,11 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
-## Bugfix candidate 1.4.1rc1
+## Bugfix candidate 1.4.1rc2
 
-[1.4.1rc1](docs/release-1.4.1rc1.md) reports failed battery-mode actions to Home
-Assistant and no longer treats missing readback fields as confirmed settings.
-Enable prereleases in HACS to test it. Stable remains 1.4.0.
+[1.4.1rc2](docs/release-1.4.1rc2.md) includes the battery action error fixes
+from RC1. Automatic login stops at the first successful profile. Failed attempts
+show a reason per profile, including version rejections. Stable remains 1.4.0.
 
 ## Stable release 1.4.0
 
@@ -223,29 +223,36 @@ Please note that this code was developed with the assistance of AI, which may ex
 
 - Check Home Assistant logs for details about any errors
 - Verify your Hoymiles Cloud credentials
-- If setup fails, note the exact Hoymiles message shown in the logs or config flow. Messages about `S-Miles Home` or app version requirements usually indicate an account/client compatibility issue rather than a wrong password.
-- The integration logs now include all attempted auth profiles and their returned status/message. Useful loggers are `custom_components.hoymiles_cloud.config_flow` and `custom_components.hoymiles_cloud.hoymiles_api`.
-- If a browser login works but the integration still fails, the most helpful follow-up is a sanitized network trace of the v3 login flow: the full `/iam/pub/3/auth/pre-insp` response body, the `/iam/pub/3/auth/login` request body, and the relevant request headers with secrets masked.
+- Automatic login stops at the first success. If all profiles fail, a version
+  rejection may apply to just one of them. Check the profile and error category
+  for each attempt in the integration logs.
+- For #86, include the integration version, Home Assistant version, working
+  official app and its version, and the affected profile categories. Keep
+  account details, network traces and request or response bodies private.
 - Ensure your Home Assistant instance has internet access to reach the Hoymiles Cloud API
 
 ### Auth test script
 
+The script prompts for credentials. The explicit `--try-matrix` check tests
+each profile even after success. The legacy `--dump-raw` option now shows only
+the HTTP status and whether expected fields are present.
+
 You can test live authentication outside Home Assistant without saving credentials in the repository:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --try-matrix
+python3 scripts/test_login_flow.py --try-matrix
 ```
 
 Target a single profile:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --auth-mode home_v3
+python3 scripts/test_login_flow.py --auth-mode home_v3
 ```
 
 Override the app version for installer/home testing:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --auth-mode installer_v3 --app-version 3.7.1
+python3 scripts/test_login_flow.py --auth-mode installer_v3 --app-version 3.7.1
 ```
 
 ## Support

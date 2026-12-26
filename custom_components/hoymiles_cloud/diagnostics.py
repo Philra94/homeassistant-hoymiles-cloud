@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - enables pure unit tests without Home A
         return _redact(data)
 
 from .burst import Sample
-from .const import CONF_APP_VERSION, CONF_AUTH_MODE, DOMAIN
+from .const import CONF_AUTH_MODE, DOMAIN
 from .data import (
     get_allowed_battery_modes,
     get_backend_modes,
@@ -231,15 +231,13 @@ async def async_get_config_entry_diagnostics(
             "entry_id": entry.entry_id,
             "title": entry.title,
             "auth_mode": entry.data.get(CONF_AUTH_MODE),
-            "app_version": entry.data.get(CONF_APP_VERSION),
             "options": dict(entry.options),
         },
         "auth": {
             "selected_mode": entry.data.get(CONF_AUTH_MODE),
             "auth_method": api.auth_method,
             "last_auth_attempt": api.last_auth_attempt,
-            "last_auth_status": api.last_auth_status,
-            "last_auth_message": api.last_auth_message,
+            "last_auth_error": api.last_auth_error_key,
             "last_auth_attempt_summary": api.last_auth_attempt_summary,
         },
         # Last outcome of every station-scoped list endpoint, so an empty
