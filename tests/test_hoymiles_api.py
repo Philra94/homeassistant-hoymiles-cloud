@@ -978,6 +978,7 @@ def test_transient_login_error_is_safe_and_recoverable(failure_kind, caplog):
         asyncio.run(api.authenticate(auth_mode='legacy_v0'))
     assert marker not in str(result.value)
     assert marker not in api.last_auth_attempt_summary
+    assert marker not in repr(api.last_auth_attempts)
     assert marker not in caplog.text
     assert api.last_auth_error_key == 'cannot_connect'
     assert asyncio.run(api.authenticate(auth_mode='legacy_v0'))
@@ -1014,3 +1015,39 @@ def test_incomplete_battery_readback_does_not_confirm_or_repeat_write():
     api.set_battery_config_direct.assert_not_awaited()
     api.get_battery_settings.return_value['mode_settings'][1]['reserve_soc'] = 20
     assert asyncio.run(api.apply_battery_mode_payload('1', 1, {'reserve_soc': 20})) is True
+
+
+def test_auto_login_stops_at_first_success():
+    """A later profile must never open a second session after success."""
+    session = FakeSession([
+        {"status": "0", "message": "success", "data": {"a": None, "n": "nonce"}},
+        {"status": "0", "message": "success", "data": {"token": "synthetic"}},
+        *[{"status": "1", "message": "version is low"} for _ in range(3)],
+    ])
+    api = HoymilesAPI(session, "user@example.test", "synthetic")
+
+    assert asyncio.run(api.authenticate())
+    assert len(session.requests) == 2
+    assert [attempt.method for attempt in api.last_auth_attempts] == ["web_v3"]
+    assert api.last_auth_error_key is None
+
+
+def test_rejected_login_only_reports_normalized_results(caplog):
+    """Distinguish a profile-specific version gate without logging the response."""
+    marker = "SYNTHETIC_ECHO"
+    session = FakeSession([
+        {"status": "1", "message": "Invalid credentials"},
+        {"status": marker, "message": f"Your app version is low. {marker}"},
+        {"status": "1", "message": "Invalid credentials"},
+        {"status": "1", "message": "Invalid credentials"},
+    ])
+    api = HoymilesAPI(session, "user@example.test", "synthetic")
+
+    assert not asyncio.run(api.authenticate())
+    assert api.last_auth_error_key == AUTH_ERROR_APP_UPDATE_REQUIRED
+    assert "installer_v3" in api.last_auth_attempt_summary
+    assert AUTH_ERROR_APP_UPDATE_REQUIRED in api.last_auth_attempt_summary
+    assert "invalid_auth" in api.last_auth_attempt_summary
+    assert marker not in api.last_auth_attempt_summary
+    assert marker not in repr(api.last_auth_attempts)
+    assert marker not in caplog.text
