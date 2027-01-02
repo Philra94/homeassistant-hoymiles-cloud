@@ -2,10 +2,10 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
-## Release candidate 1.5.0rc4
+## Release candidate 1.5.0rc5
 
 This prerelease adds optional local readings for HYT hybrid inverters with a
-compatible DTS Wi-Fi stick. Select version `1.5.0rc4` in HACS with prereleases
+compatible DTS Wi-Fi stick. Select version `1.5.0rc5` in HACS with prereleases
 enabled, then restart Home Assistant. See [Local HYT readings](#local-hyt-readings)
 for setup and supported measurements.
 
@@ -16,19 +16,30 @@ before a Wi-Fi connection can be set up.
 Battery Charging uses the same fresh local battery power as the power and flow
 direction sensors. It falls back to cloud data once the local value expires.
 
-[1.5.0rc4](docs/release-1.5.0rc4.md) also stops automatic login at the first
+[1.5.0rc5](docs/release-1.5.0rc5.md) also stops automatic login at the first
 success and reports a normalized error category per attempted profile.
 
-## Bugfix candidate 1.4.1rc2
+## Bugfix candidate 1.4.1rc3
 
-[1.4.1rc2](docs/release-1.4.1rc2.md) includes the battery action error fixes
-from RC1. Automatic login stops at the first successful profile. Failed attempts
-show a reason per profile, including version rejections. Stable remains 1.4.0.
+[1.4.1rc3](docs/release-1.4.1rc3.md) includes the RC2 login and battery
+confirmation fixes. Setup and reauthentication mask the password and require
+re-entry after a failed attempt. Stable remains 1.4.0.
+
+### Battery and relay controls in this candidate
+
+- Changing to a battery mode requires live writable settings for that mode.
+  If they are missing, configure it in the Hoymiles app and refresh the
+  integration. Off-Grid accepts its documented empty settings block.
+- Turning off Relay Automation saves the active configuration in Home Assistant
+  for this account and station before disabling it. Turning it on restores the
+  saved configuration only if the disabled settings still match. If the switch
+  was already off when you installed this version or you edited it externally,
+  enable and configure the automation in Hoymiles first.
 
 ## Stable release 1.4.0
 
 [1.4.0](docs/release-1.4.0.md) includes the RC6 reliability, telemetry and privacy
-fixes. It also addresses the HACS review: Home Assistant supplies `aiohttp`, so
+fixes. It also addresses the initial HACS dependency review: Home Assistant supplies `aiohttp`, so
 it is no longer listed as an integration dependency. HACS default-store inclusion
 is still pending; use the custom-repository installation instructions below.
 

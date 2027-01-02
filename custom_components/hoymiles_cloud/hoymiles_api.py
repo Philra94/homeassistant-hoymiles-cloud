@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import binascii
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from datetime import datetime
 import hashlib
@@ -45,13 +46,8 @@ from .const import (
     API_EPS_PROFIT_URL,
     API_AI_STATUS_URL,
     API_FIRMWARE_STATUS_URL,
-    BATTERY_MODE_ECONOMY,
+    BATTERY_MODE_OFF_GRID,
     BATTERY_MODE_IDS,
-    BATTERY_MODE_SELF_CONSUMPTION,
-    BATTERY_MODE_FORCE_CHARGE,
-    BATTERY_MODE_TIME_OF_USE,
-    BATTERY_MODE_BACKUP,
-    BATTERY_MODE_FORCE_DISCHARGE,
     BATTERY_MODES,
     AUTH_MODE_AUTO,
     AUTH_MODE_HOME_V3,
@@ -79,11 +75,13 @@ from .data import (
     MODE_KEY_MAPPING,
     MODULE_DATA_QUOTAS,
     battery_settings_readable,
+    battery_settings_writable,
     build_empty_battery_settings,
     build_empty_relay_settings,
-    get_mode_settings,
     latest_module_values,
+    relay_settings_enabled,
     relay_settings_readable,
+    relay_settings_writable,
 )
 from .chart_pb import decode_line_chart
 
@@ -110,16 +108,6 @@ class _BurstUnauthorized(LiveDataError):
     """Retry one HTTP 401 with refreshed credentials before requesting reauth."""
 
 
-DEFAULT_MODE_SETTINGS: dict[int, dict[str, Any]] = {
-    BATTERY_MODE_SELF_CONSUMPTION: {"reserve_soc": 10},
-    BATTERY_MODE_ECONOMY: {"reserve_soc": 10, "money_code": "$", "date": []},
-    BATTERY_MODE_BACKUP: {"reserve_soc": 100},
-    4: {},
-    BATTERY_MODE_FORCE_CHARGE: {"reserve_soc": 70, "max_power": 50.0},
-    BATTERY_MODE_FORCE_DISCHARGE: {"reserve_soc": 30, "max_power": 50.0},
-    7: {"reserve_soc": 30, "max_soc": 70, "meter_power": 3000},
-    BATTERY_MODE_TIME_OF_USE: {"reserve_soc": 10},
-}
 INDICATOR_ENDPOINT_NAMES: dict[int, str] = {
     INDICATOR_TYPE_PV: "pv_indicators",
     INDICATOR_TYPE_GRID: "grid_indicators",
@@ -1666,9 +1654,10 @@ class HoymilesAPI:
 
         return self._parse_relay_settings_response(final_response)
 
-    def _default_mode_settings(self, mode: int) -> dict[str, Any]:
-        """Return default settings for a battery mode."""
-        return deepcopy(DEFAULT_MODE_SETTINGS.get(mode, {}))
+    @staticmethod
+    def _settings_writable(response: dict, data: dict, payload: dict) -> bool:
+        """A successful settings read must never override an explicit write denial."""
+        return all(item.get("writable", True) is True for item in (response, data, payload))
 
     def _parse_relay_settings_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Normalize a completed relay settings response."""
@@ -1702,7 +1691,7 @@ class HoymilesAPI:
 
         return {
             "readable": True,
-            "writable": True,
+            "writable": self._settings_writable(response, response_data, settings_payload),
             "data": deepcopy(settings_payload),
             "error_status": None,
             "error_message": None,
@@ -1814,21 +1803,29 @@ class HoymilesAPI:
         if not isinstance(mode_data, dict):
             return build_empty_battery_settings(message="Invalid battery settings payload")
 
-        current_mode = settings_payload.get("mode", BATTERY_MODE_SELF_CONSUMPTION)
+        current_mode = settings_payload.get("mode")
+        if type(current_mode) is not int:
+            current_mode = None
         current_mode_key = MODE_KEY_MAPPING.get(current_mode)
 
-        result = build_empty_battery_settings(readable=True, writable=True)
+        result = build_empty_battery_settings(
+            readable=True,
+            writable=self._settings_writable(response, response_data, settings_payload),
+        )
         result["data"] = {"mode": current_mode}
-        result["mode_data"] = deepcopy(mode_data)
+        result["mode_data"] = {
+            key: deepcopy(value) for key, value in mode_data.items() if isinstance(value, dict)
+        }
         result["available_modes"] = []
 
-        if current_mode_key and current_mode_key in mode_data:
+        if current_mode_key and current_mode_key in result["mode_data"]:
             result["data"]["reserve_soc"] = mode_data[current_mode_key].get("reserve_soc")
 
         for mode_id, k_mode in MODE_KEY_MAPPING.items():
-            if k_mode in mode_data:
+            block = result["mode_data"].get(k_mode)
+            if isinstance(block, dict) and (block or mode_id == BATTERY_MODE_OFF_GRID):
                 result["available_modes"].append(mode_id)
-                result["mode_settings"][mode_id] = deepcopy(mode_data[k_mode])
+                result["mode_settings"][mode_id] = deepcopy(block)
 
         _LOGGER.debug("Cloud response received; payload omitted for privacy")
         return result
@@ -2084,10 +2081,10 @@ class HoymilesAPI:
                 command_label=f"relay settings write for station {station_id}",
             )
         except json.JSONDecodeError as err:
-            _LOGGER.error("Error decoding relay settings write response: %s", err)
+            _LOGGER.error("Error decoding relay settings write response: %s", type(err).__name__)
             return False
         except Exception as err:
-            _LOGGER.error("Error writing relay settings: %s", err)
+            _LOGGER.error("Error writing relay settings: %s", type(err).__name__)
             raise
 
         if resolved.get("status") == "0" and resolved.get("message") == "success":
@@ -2106,24 +2103,21 @@ class HoymilesAPI:
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Return current settings and a writable payload for a mode."""
         current_settings = await self.get_battery_settings(station_id)
-        if not battery_settings_readable(current_settings):
-            _LOGGER.warning(
-                "Battery settings are not readable for station %s; writes are disabled",
-                station_id,
-            )
+        if not (
+            battery_settings_readable(current_settings)
+            and battery_settings_writable(current_settings)
+        ):
             return None, {}
-
         if mode not in current_settings.get("available_modes", []):
-            _LOGGER.warning("Battery mode %s is unsupported for station %s", mode, station_id)
             return None, {}
 
-        mode_settings = get_mode_settings(current_settings, mode) or self._default_mode_settings(mode)
-
-        if mode == BATTERY_MODE_ECONOMY:
-            mode_settings.setdefault("money_code", "$")
-            mode_settings.setdefault("date", [])
-
-        return current_settings, mode_settings
+        # Only off-grid is documented as a mode-only command. Even that mode
+        # must have its own explicit block in this station's current response.
+        blocks = current_settings.get("mode_data")
+        block = blocks.get(MODE_KEY_MAPPING[mode]) if isinstance(blocks, dict) else None
+        if not isinstance(block, dict) or (not block and mode != BATTERY_MODE_OFF_GRID):
+            return None, {}
+        return current_settings, deepcopy(block)
 
     async def set_battery_mode_settings(
         self,
@@ -2153,8 +2147,6 @@ class HoymilesAPI:
         current_settings, current_mode_settings = await self._get_writable_mode_settings(station_id, mode)
         if current_settings is None:
             return False
-        if not current_mode_settings and not settings and mode not in DEFAULT_MODE_SETTINGS:
-            return False
 
         mode_settings = (
             self._merge_mode_settings(current_mode_settings, settings)
@@ -2162,10 +2154,8 @@ class HoymilesAPI:
             else deepcopy(settings)
         )
 
-        if mode == BATTERY_MODE_ECONOMY:
-            mode_settings.setdefault("money_code", "$")
-            mode_settings.setdefault("date", [])
-
+        if not mode_settings and mode != BATTERY_MODE_OFF_GRID:
+            return False
         return await self.apply_battery_mode_payload(station_id, mode, mode_settings)
 
     async def set_battery_mode(self, station_id: str, mode: int) -> bool:
@@ -2178,14 +2168,8 @@ class HoymilesAPI:
             current_settings, mode_settings = await self._get_writable_mode_settings(station_id, mode)
             if current_settings is None:
                 return False
-            if not mode_settings and mode not in DEFAULT_MODE_SETTINGS:
-                return False
 
-            _LOGGER.info(
-                "Setting battery mode to %s for station ID: %s",
-                BATTERY_MODES.get(mode),
-                station_id,
-            )
+            _LOGGER.info("Setting battery mode to %s", BATTERY_MODES.get(mode))
             return await self.apply_battery_mode_payload(station_id, mode, mode_settings)
 
     async def set_reserve_soc(self, station_id: str, reserve_soc: int) -> bool:
@@ -2196,16 +2180,16 @@ class HoymilesAPI:
 
         async with self._battery_write_lock(station_id):
             current_settings = await self.get_battery_settings(station_id)
-            if not battery_settings_readable(current_settings):
-                _LOGGER.warning(
-                    "Skipping reserve SOC update because settings are unavailable for station %s",
-                    station_id,
-                )
+            if not (
+                battery_settings_readable(current_settings)
+                and battery_settings_writable(current_settings)
+            ):
+                _LOGGER.warning("Skipping reserve SOC update because settings are unavailable")
                 return False
 
-            current_mode = current_settings.get("data", {}).get(
-                "mode", BATTERY_MODE_SELF_CONSUMPTION
-            )
+            current_mode = current_settings.get("data", {}).get("mode")
+            if current_mode not in BATTERY_MODE_IDS:
+                return False
             return await self._set_battery_mode_settings_locked(
                 station_id, current_mode, {"reserve_soc": reserve_soc}, merge=True
             )
@@ -2233,33 +2217,52 @@ class HoymilesAPI:
             updates,
         )
 
-    async def set_relay_enabled(self, station_id: str, enabled: bool) -> bool:
-        """Enable or disable dry-contact control using the current relay payload."""
-        relay_settings = await self.get_relay_settings(station_id)
-        if not relay_settings_readable(relay_settings):
-            _LOGGER.warning("Relay settings are unavailable for station %s", station_id)
-            return False
-
-        relay_payload = deepcopy(relay_settings.get("data", {}))
-        if not isinstance(relay_payload, dict):
-            return False
-
-        nested = relay_payload.setdefault("data", {})
+    @staticmethod
+    def _disabled_relay_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Only change known automation flags on a well-formed relay configuration."""
+        if not isinstance(payload, dict) or type(payload.get("mode")) is not int:
+            return None
+        disabled = deepcopy(payload)
+        nested = disabled.get("data")
         if not isinstance(nested, dict):
-            nested = {}
-            relay_payload["data"] = nested
+            return None
+        disabled["mode"] = 0
+        for key in ("k_2", "k_3"):
+            if key not in nested:
+                continue
+            rule = nested[key]
+            if not isinstance(rule, dict) or type(rule.get("mode")) is not int:
+                return None
+            rule["mode"] = 0
+        return disabled
+
+    async def set_relay_enabled(
+        self,
+        station_id: str,
+        enabled: bool,
+        *,
+        saved_payload: dict[str, Any] | None = None,
+        save_payload: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Disable only after saving, and restore only a matching configuration."""
+        settings = await self.get_relay_settings(station_id)
+        if not relay_settings_readable(settings) or not relay_settings_writable(settings):
+            return False
+        current = settings.get("data")
+        disabled = self._disabled_relay_payload(current)
+        if disabled is None:
+            return False
+        if relay_settings_enabled(settings) == enabled:
+            return True
 
         if enabled:
-            if relay_payload.get("mode") in (None, 0):
-                relay_payload["mode"] = 1
-            if nested.get("k_2", {}).get("mode", 0) == 0 and nested.get("k_3", {}).get("mode", 0) == 0:
-                nested.setdefault("k_2", {})
-                nested["k_2"]["mode"] = 2
-        else:
-            relay_payload["mode"] = 0
-            if isinstance(nested.get("k_2"), dict):
-                nested["k_2"]["mode"] = 0
-            if isinstance(nested.get("k_3"), dict):
-                nested["k_3"]["mode"] = 0
+            if not saved_payload or self._disabled_relay_payload(saved_payload) != current:
+                return False
+            if not relay_settings_enabled({"readable": True, "data": saved_payload}):
+                return False
+            return await self._write_relay_payload(station_id, deepcopy(saved_payload))
 
-        return await self._write_relay_payload(station_id, relay_payload)
+        if save_payload is None:
+            return False
+        await save_payload(deepcopy(current))
+        return await self._write_relay_payload(station_id, disabled)

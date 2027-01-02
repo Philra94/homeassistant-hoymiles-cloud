@@ -126,6 +126,14 @@
       "local_multiple": "Several addresses matched. Enter the IP address or hostname of the stick you want to use."
     }
   },
+  "exceptions": {
+    "relay_configuration_unavailable": {
+      "message": "Cannot safely change relay automation. Check write access and configure the relay in the Hoymiles app if no matching saved configuration exists."
+    },
+    "relay_update_failed": {
+      "message": "The relay update failed. Check the automation in the Hoymiles app before retrying."
+    }
+  },
   "entity": {
     "sensor": {
       "pv_power": {

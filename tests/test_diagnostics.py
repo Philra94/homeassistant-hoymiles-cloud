@@ -193,12 +193,21 @@ def test_diagnostics_include_device_fetch_status() -> None:
         },
     )
 
+    api.device_fetch_status["123:microinverter_detail:example"] = {
+        "endpoint": "microinverter_detail:example", "station_id": "123", "ok": False,
+    }
+    api.device_fetch_status["456:meters"] = {
+        "endpoint": "meters", "station_id": "456", "ok": True, "message": "synthetic-echo",
+    }
     diagnostics = _diagnostics_for({"devices": {}}, api=api)
 
     fetch_status = diagnostics["device_fetch_status"]
-    assert fetch_status["123:inverters"]["ok"] is False
-    assert fetch_status["123:inverters"]["message"] == "No Permission"
-    assert fetch_status["123:microinverters"]["count"] == 1
+    assert all(value not in str(fetch_status) for value in ("123", "456", "detail:example", "synthetic-echo"))
+    assert fetch_status["station_2:meters"]["ok"] is True
+    assert fetch_status["station_1:inverters"]["ok"] is False
+    assert fetch_status["station_1:inverters"]["message"] == "No Permission"
+    assert fetch_status["station_1:microinverters"]["count"] == 1
+    assert "123:inverters" in api.device_fetch_status
 
 
 def test_diagnostics_tolerate_api_without_fetch_status() -> None:

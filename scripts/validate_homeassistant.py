@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 from homeassistant.config_entries import ConfigEntry, ConfigEntries, ConfigEntryState, current_entry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
+from homeassistant.helpers import device_registry as dr, entity_registry as er, frame, storage
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -30,6 +30,7 @@ from custom_components.hoymiles_cloud import (  # noqa: E402
 )
 from custom_components.hoymiles_cloud import config_flow  # noqa: E402
 from custom_components.hoymiles_cloud.const import DOMAIN  # noqa: E402
+from custom_components.hoymiles_cloud.switch import HoymilesRelaySwitch  # noqa: E402
 from custom_components.hoymiles_cloud.hoymiles_api import LiveDataAuthError  # noqa: E402
 from custom_components.hoymiles_cloud.local_api import LocalEndpoint  # noqa: E402
 from custom_components.hoymiles_cloud.local_polling import LocalPoller, LocalSample, local_value  # noqa: E402
@@ -167,12 +168,15 @@ async def validate_account_storage(hass: HomeAssistant) -> None:
             await setup(entry)
             runtime = hass.data[DOMAIN][entry.entry_id]
             runtime["stored_data"]["stations"]["station-a"]["account_marker"] = index
+            runtime["stored_data"]["stations"]["station-a"]["relay_restore"] = {"mode": index + 1}
             await runtime["store"].async_save(runtime["stored_data"])
         for entry in entries:
             assert await async_unload_entry(hass, entry)
         for index, entry in enumerate(entries):
             await setup(entry)
-            assert hass.data[DOMAIN][entry.entry_id]["stored_data"]["stations"]["station-a"]["account_marker"] == index
+            station_data = hass.data[DOMAIN][entry.entry_id]["stored_data"]["stations"]["station-a"]
+            assert station_data["account_marker"] == index
+            assert station_data["relay_restore"] == {"mode": index + 1}
         for entry in entries:
             assert await async_unload_entry(hass, entry)
     FakeAPI.fast_polling = previous
@@ -184,6 +188,11 @@ async def main() -> None:
         hass.config_entries = ConfigEntries(hass, {})
         await hass.config_entries.async_initialize()
         frame.async_setup(hass)
+        # Newer HA versions wait for bootstrap to initialize storage before registry reads.
+        if hasattr(storage, "get_internal_store_manager"):
+            await storage.get_internal_store_manager(hass).async_initialize()
+        if hasattr(hass.config_entries, "async_wait_initialized"):
+            await hass.config_entries.async_initialize()
         hass.data[dr.DATA_REGISTRY] = dr.DeviceRegistry(hass)
         await dr.async_get(hass).async_load(load_empty=True)
         await er.async_get(hass).async_load(load_empty=True)
@@ -394,11 +403,38 @@ async def main() -> None:
             await hass.async_block_till_done()
             assert len(entities["sensor"]) == once, "discovery duplicated entities"
 
-            # A successful write followed by an unreadable settings response
-            # must retain the user's draft even if the old coordinator data
-            # had readable settings. This checks an awaited refresh occurs.
             runtime = hass.data[DOMAIN][entry.entry_id]
-            # Failed mode writes must fail the HA action, not merely log an error.
+
+            relay = HoymilesRelaySwitch(coordinator, runtime["api"], "station-a", "Synthetic", runtime)
+            original = {"mode": 3, "data": {"k_3": {"mode": 5, "limit": 42}}}
+
+            async def toggle(sid, enabled, *, saved_payload, save_payload):
+                if enabled:
+                    return saved_payload == original
+                await save_payload(original)
+                return True
+
+            with (
+                patch.object(runtime["api"], "set_relay_enabled", toggle),
+                patch.object(coordinator, "async_request_refresh", AsyncMock()) as relay_refresh,
+            ):
+                try:
+                    await relay.async_turn_on()
+                except HomeAssistantError:
+                    pass
+                else:
+                    raise AssertionError("Missing relay backup must fail the action")
+                relay_refresh.assert_not_awaited()
+                await relay.async_turn_off()
+                stored = await runtime["store"].async_load()
+                assert stored["stations"]["station-a"]["relay_restore"] == original
+                assert "relay_restore" not in stored["stations"]["station-b"]
+                await relay.async_turn_on()
+                stored = await runtime["store"].async_load()
+                assert "relay_restore" not in stored["stations"]["station-a"]
+                assert relay_refresh.await_count == 2
+
+            # Failed mode writes must fail the HA action.
             from custom_components.hoymiles_cloud.select import HoymilesBatteryModeSelect, MODE_OPTIONS
             mode_select = HoymilesBatteryModeSelect(coordinator, runtime["api"], "station-a", "Synthetic station")
             with patch.object(runtime["api"], "set_battery_mode", AsyncMock(return_value=False)) as write, patch.object(coordinator, "async_request_refresh", AsyncMock()) as refresh:
@@ -438,6 +474,9 @@ async def main() -> None:
                     await coordinator.async_refresh()
                     assert not coordinator.data["station-a"]["battery_settings"]["readable"]
             station = coordinator.data["station-a"]
+            # A successful write followed by an unreadable settings response
+            # must retain the user's draft even if the old coordinator data
+            # had readable settings. This checks an awaited refresh occurs.
             station["battery_settings"] = {"readable": True}
             station["schedule_editor"] = {
                 "modes": {8: {"validation_errors": [], "draft": {"periods": []}}}
@@ -531,12 +570,23 @@ async def main() -> None:
             flow = config_flow.ConfigFlow()
             flow.hass = hass
             flow.context = {"entry_id": entry.entry_id}
+
+            def check_password_field(form_schema):
+                schema = form_schema.schema
+                field = next(field for field in schema if field == "password")
+                assert schema[field].serialize()["selector"]["text"]["type"] == "password"
+                assert not callable(field.default), "Form must never send a password default"
+
+            check_password_field((await flow.async_step_user())["data_schema"])
+            check_password_field(config_flow._build_user_schema({"password": "synthetic"}))
             form = await flow.async_step_reauth(dict(entry.data))
+            check_password_field(form["data_schema"])
             assert form["type"] == "form"
             mismatch = await flow.async_step_reauth_confirm({
                 "username": "different@example.test", "password": "good",
                 "auth_mode": "auto", "app_version": "",
             })
+            check_password_field(mismatch["data_schema"])
             assert mismatch["errors"]["base"] == "account_mismatch"
             assert not reloads
             success = await flow.async_step_reauth_confirm({
