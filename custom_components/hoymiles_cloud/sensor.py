@@ -25,6 +25,7 @@ from homeassistant.const import (
     UnitOfFrequency,
     UnitOfMass,
     UnitOfPower,
+    UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
@@ -63,6 +64,7 @@ from .device import (
     build_primary_inverter_device_info,
     build_station_device_info,
 )
+from .local_polling import LocalSample, local_value
 from .schedule_editor import (
     get_editor_state,
     get_mode_entry_count,
@@ -650,6 +652,27 @@ GRID_INDICATOR_SPECS = [
 ]
 
 
+LOCAL_SENSOR_SPECS = [
+    ("local_battery_health", PERCENTAGE, None, get_battery_device_info),
+    ("local_battery_voltage", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, get_battery_device_info),
+    ("local_battery_temperature_min", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, get_battery_device_info),
+    ("local_battery_temperature_max", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, get_battery_device_info),
+    ("local_battery_charge_energy", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, get_battery_device_info),
+    ("local_battery_discharge_energy", UnitOfEnergy.KILO_WATT_HOUR, SensorDeviceClass.ENERGY, get_battery_device_info),
+    ("local_battery_mode", None, None, get_battery_device_info),
+    ("local_battery_reserve_soc", PERCENTAGE, None, get_battery_device_info),
+    ("local_inverter_frequency", UnitOfFrequency.HERTZ, SensorDeviceClass.FREQUENCY, get_inverter_device_info),
+    *[
+        (f"local_grid_reactive_power_l{phase}", "var", SensorDeviceClass.REACTIVE_POWER, get_inverter_device_info)
+        for phase in (1, 2, 3)
+    ],
+    *[
+        (f"local_eps_voltage_l{phase}", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, get_inverter_device_info)
+        for phase in (1, 2, 3)
+    ],
+]
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -667,7 +690,9 @@ async def async_setup_entry(
             station_data = get_station_data(coordinator, station_id)
 
             for description in STATION_SENSORS:
-                if description.exists_fn and not description.exists_fn(station_data):
+                local_key = "battery_power" if description.key == "battery_flow_direction" else description.key
+                if (description.exists_fn and not description.exists_fn(station_data)
+                        and local_value(station_data, local_key) is None):
                     continue
                 entities.append(
                     HoymilesAggregateSensor(
@@ -706,6 +731,17 @@ async def async_setup_entry(
                             entities.append(HoymilesModuleSensor(coordinator, station_id, station_name, serial, port, metric))
 
             channels = set(discover_pv_channels(station_data.get("pv_indicators", {})))
+            for sample_key in ("local_telemetry", "local_settings"):
+                if not isinstance(sample := station_data.get(sample_key), LocalSample):
+                    continue
+                entities.extend(
+                    HoymilesLocalSensor(coordinator, station_id, station_name, spec)
+                    for spec in LOCAL_SENSOR_SPECS if spec[0] in sample.values
+                )
+                if sample_key == "local_telemetry":
+                    channels.update(
+                        int(key.split("_")[0]) for key in sample.values if key.endswith("_pv_p")
+                    )
             if "burst" in station_data and len(station_data.get("devices", {}).get("microinverters", {})) == 1:
                 targets = inverter_targets(station_data)
                 if len(targets) == 1:
@@ -720,7 +756,8 @@ async def async_setup_entry(
                 )
 
             for entity_key, label, indicator_key, unit, device_class, precision in GRID_INDICATOR_SPECS:
-                if has_grid_indicator(station_data, indicator_key):
+                if (has_grid_indicator(station_data, indicator_key)
+                        or local_value(station_data, indicator_key) is not None):
                     entities.append(
                         HoymilesGridIndicatorSensor(
                             coordinator,
@@ -920,6 +957,36 @@ class HoymilesBaseSensor(CoordinatorEntity, SensorEntity):
         return get_station_data(self.coordinator, self._station_id)
 
 
+class HoymilesLocalSensor(HoymilesBaseSensor):
+    """A read-only measurement or setting that only the WLAN client provides."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, station_id, station_name, spec) -> None:
+        super().__init__(coordinator, station_id, station_name)
+        self._key, unit, device_class, device_info = spec
+        self._attr_unique_id = f"{DOMAIN}_{station_id}_{self._key}"
+        self._attr_translation_key = self._key
+        self._attr_native_unit_of_measurement = unit
+        self._attr_device_class = device_class
+        self._attr_device_info = device_info(station_id, station_name, self._get_station_data())
+        if self._key in {"local_battery_mode", "local_battery_reserve_soc"}:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        if unit is not None and device_class != SensorDeviceClass.ENERGY:
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> StateType:
+        value = local_value(self._get_station_data(), self._key)
+        if self._key == "local_battery_mode" and value is not None:
+            return BATTERY_MODES.get(value)
+        return value
+
+    @property
+    def available(self) -> bool:
+        return self.native_value is not None
+
+
 class HoymilesAggregateSensor(HoymilesBaseSensor):
     """Representation of a generic aggregate sensor."""
 
@@ -960,14 +1027,20 @@ class HoymilesAggregateSensor(HoymilesBaseSensor):
     @property
     def native_value(self) -> StateType:
         """Return the state of the sensor."""
+        station_data = self._get_station_data()
+        key = self.entity_description.key
+        if key == "battery_flow_direction" and (power := local_value(station_data, "battery_power")) is not None:
+            return "discharging" if power > 0 else "charging" if power < 0 else "unknown"
+        if (value := local_value(station_data, key)) is not None:
+            return value
         if self.entity_description.key in {"pv_power", "pv_string_power", "ev_charger_power"}:
-            handled, value = select_power(self._get_station_data(), self.entity_description.key)
+            handled, value = select_power(station_data, key)
             if handled:
                 return value
         if not self.entity_description.value_fn:
             return None
         try:
-            value = self.entity_description.value_fn(self._get_station_data())
+            value = self.entity_description.value_fn(station_data)
         except Exception as err:  # pragma: no cover - defensive logging
             _LOGGER.error("Error getting sensor value for %s: %s", self.entity_description.key, err)
             return None
@@ -986,6 +1059,10 @@ class HoymilesAggregateSensor(HoymilesBaseSensor):
     def available(self) -> bool:
         """Return if entity is available."""
         station_data = self._get_station_data()
+        key = self.entity_description.key
+        local_key = "battery_power" if key == "battery_flow_direction" else key
+        if local_value(station_data, local_key) is not None:
+            return True
         if self.entity_description.key in {"pv_power", "pv_string_power", "ev_charger_power"}:
             handled, value = select_power(station_data, self.entity_description.key)
             if handled:
@@ -1131,22 +1208,28 @@ class HoymilesPVChannelSensor(HoymilesBaseSensor):
     @property
     def native_value(self) -> float | None:
         """Return the current indicator value."""
+        station_data = self._get_station_data()
+        if (value := local_value(station_data, self._indicator_key)) is not None:
+            return value
         if self._metric == "p":
-            handled, value = select_channel_power(self._get_station_data(), self._channel)
+            handled, value = select_channel_power(station_data, self._channel)
             if handled:
                 return value
         return safe_float_convert(
-            get_pv_indicator_value(self._get_station_data().get("pv_indicators", {}), self._indicator_key)
+            get_pv_indicator_value(station_data.get("pv_indicators", {}), self._indicator_key)
         )
 
     @property
     def available(self) -> bool:
         """Return whether this PV channel is present in the payload."""
+        station_data = self._get_station_data()
+        if local_value(station_data, self._indicator_key) is not None:
+            return True
         if self._metric == "p":
-            handled, value = select_channel_power(self._get_station_data(), self._channel)
+            handled, value = select_channel_power(station_data, self._channel)
             if handled:
                 return value is not None
-        return self.coordinator.last_update_success and has_pv_indicator(self._get_station_data(), self._indicator_key)
+        return self.coordinator.last_update_success and has_pv_indicator(station_data, self._indicator_key)
 
 
 class HoymilesBurstInverterSensor(HoymilesBaseSensor):
@@ -1232,7 +1315,10 @@ class HoymilesGridIndicatorSensor(HoymilesBaseSensor):
     @property
     def native_value(self) -> StateType:
         """Return the current grid-indicator value."""
-        value = get_indicator_value(self._get_station_data().get("grid_indicators", {}), self._indicator_key)
+        station_data = self._get_station_data()
+        if (value := local_value(station_data, self._indicator_key)) is not None:
+            return value
+        value = get_indicator_value(station_data.get("grid_indicators", {}), self._indicator_key)
         if self._attr_native_unit_of_measurement is None:
             return value
         return safe_float_convert(value)
@@ -1240,7 +1326,10 @@ class HoymilesGridIndicatorSensor(HoymilesBaseSensor):
     @property
     def available(self) -> bool:
         """Return whether the indicator is present in the payload."""
-        return self.coordinator.last_update_success and has_grid_indicator(self._get_station_data(), self._indicator_key)
+        station_data = self._get_station_data()
+        return local_value(station_data, self._indicator_key) is not None or (
+            self.coordinator.last_update_success and has_grid_indicator(station_data, self._indicator_key)
+        )
 
 
 class HoymilesScheduleEditorModeSensor(HoymilesBaseSensor):

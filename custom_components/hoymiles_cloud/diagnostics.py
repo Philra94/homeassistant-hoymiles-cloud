@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
+import time
 from typing import Any
 
 try:
@@ -29,12 +30,13 @@ except ImportError:  # pragma: no cover - enables pure unit tests without Home A
         return _redact(data)
 
 from .burst import Sample
-from .const import CONF_APP_VERSION, CONF_AUTH_MODE, DOMAIN
+from .const import CONF_AUTH_MODE, CONF_LOCAL_ENDPOINTS, DOMAIN
 from .data import (
     get_allowed_battery_modes,
     get_backend_modes,
     get_supported_modes,
 )
+from .local_polling import LocalSample
 
 REDACT_KEYS = {
     "ak",
@@ -157,6 +159,7 @@ def _redact_schedule_shapes(value: Any) -> Any:
 def _station_summary(station_data: dict[str, Any]) -> dict[str, Any]:
     """Return a concise station diagnostics summary."""
     devices = station_data.get("devices", {})
+    now = time.monotonic()
     return {
         "station_info": {
             key: ("**REDACTED**" if key == "name" else value)
@@ -191,6 +194,16 @@ def _station_summary(station_data: dict[str, Any]) -> dict[str, Any]:
             for scope, sample in station_data.get("burst", {}).items()
             if isinstance(sample, Sample)
         },
+        "wlan": {
+            kind: {
+                "timestamp": sample.timestamp,
+                "fresh": sample.current(now),
+                "measurements": sorted(sample.values),
+            } if isinstance(sample, LocalSample) else None
+            for kind in ("local_telemetry", "local_settings")
+            if kind in station_data
+            for sample in (station_data[kind],)
+        },
         "pv_indicators": station_data.get("pv_indicators", {}),
         "grid_indicators": station_data.get("grid_indicators", {}),
         "load_indicators": station_data.get("load_indicators", {}),
@@ -216,6 +229,31 @@ def _station_summary(station_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _device_fetch_summary(api: Any, stations: dict[str, Any]) -> dict[str, Any]:
+    """Use the same station aliases as the coordinator, never raw cache keys."""
+    aliases = {str(sid): f"station_{i}" for i, sid in enumerate(stations, 1)}
+    summary = {}
+    for result in (getattr(api, "device_fetch_status", {}) or {}).values():
+        if not isinstance(result, dict):
+            continue
+        endpoint = result.get("endpoint")
+        if not isinstance(endpoint, str) or not re.fullmatch(r"[a-z_]+", endpoint):
+            continue
+        sid = str(result.get("station_id", ""))
+        alias = aliases.setdefault(sid, f"station_{len(aliases) + 1}")
+        item = {"endpoint": endpoint, "ok": result.get("ok") is True}
+        status = result.get("status")
+        if isinstance(status, (str, int)) and re.fullmatch(r"[0-9]{1,3}", str(status)):
+            item["status"] = status
+        for key in ("total", "count"):
+            if type(result.get(key)) is int:
+                item[key] = result[key]
+        if result.get("message") in ("success", "No Permission", "No Permission."):
+            item["message"] = result["message"]
+        summary[f"{alias}:{endpoint}"] = item
+    return summary
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -231,21 +269,20 @@ async def async_get_config_entry_diagnostics(
             "entry_id": entry.entry_id,
             "title": entry.title,
             "auth_mode": entry.data.get(CONF_AUTH_MODE),
-            "app_version": entry.data.get(CONF_APP_VERSION),
-            "options": dict(entry.options),
+            "options": {key: value for key, value in entry.options.items() if key != CONF_LOCAL_ENDPOINTS},
+            "wlan_station_count": len(entry.options.get(CONF_LOCAL_ENDPOINTS, {})),
         },
         "auth": {
             "selected_mode": entry.data.get(CONF_AUTH_MODE),
             "auth_method": api.auth_method,
             "last_auth_attempt": api.last_auth_attempt,
-            "last_auth_status": api.last_auth_status,
-            "last_auth_message": api.last_auth_message,
+            "last_auth_error": api.last_auth_error_key,
             "last_auth_attempt_summary": api.last_auth_attempt_summary,
         },
         # Last outcome of every station-scoped list endpoint, so an empty
         # device list can be told apart from a denied one ("status": "3",
         # "No Permission").
-        "device_fetch_status": getattr(api, "device_fetch_status", {}) or {},
+        "device_fetch_status": _device_fetch_summary(api, coordinator_data),
         "coordinator": {
             "last_update_success": coordinator.last_update_success,
             "station_count": len(coordinator_data),

@@ -270,3 +270,24 @@ def test_hanging_inverter_request_does_not_block_station_updates():
         release.set()
         await pending
     asyncio.run(run())
+
+
+def test_burst_timezone_uses_async_resolver_and_handles_unknown_zone(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    async def check():
+        poller, api, clock, stations, _, _ = setup()
+        resolver = AsyncMock(return_value=timezone.utc)
+        monkeypatch.setattr(burst, "dt_util", SimpleNamespace(async_get_time_zone=resolver))
+        api.station = {"con": 1, "t": "2026-09-17 12:00:00", "power": {"pv": 10}}
+        await poller.poll_once("one")
+        resolver.assert_awaited_once_with("Europe/Berlin")
+        assert poller.samples["one"]["station"].state == "live"
+        resolver.return_value = None
+        clock.value += 60
+        api.station = {**api.station, "t": "2026-09-17 11:00:00"}
+        await poller.poll_once("one")
+        assert poller.samples["one"]["station"].state == "live"
+
+    asyncio.run(check())

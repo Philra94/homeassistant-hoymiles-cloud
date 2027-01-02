@@ -2,10 +2,44 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
+## Release candidate 1.5.0rc5
+
+This prerelease adds optional local readings for HYT hybrid inverters with a
+compatible DTS Wi-Fi stick. Select version `1.5.0rc5` in HACS with prereleases
+enabled, then restart Home Assistant. See [Local HYT readings](#local-hyt-readings)
+for setup and supported measurements.
+
+This candidate keeps the last verified microinverter inventory when a cloud
+request is refused, and explains when Home Assistant must load the integration
+before a Wi-Fi connection can be set up.
+
+Battery Charging uses the same fresh local battery power as the power and flow
+direction sensors. It falls back to cloud data once the local value expires.
+
+[1.5.0rc5](docs/release-1.5.0rc5.md) also stops automatic login at the first
+success and reports a normalized error category per attempted profile.
+
+## Bugfix candidate 1.4.1rc3
+
+[1.4.1rc3](docs/release-1.4.1rc3.md) includes the RC2 login and battery
+confirmation fixes. Setup and reauthentication mask the password and require
+re-entry after a failed attempt. Stable remains 1.4.0.
+
+### Battery and relay controls in this candidate
+
+- Changing to a battery mode requires live writable settings for that mode.
+  If they are missing, configure it in the Hoymiles app and refresh the
+  integration. Off-Grid accepts its documented empty settings block.
+- Turning off Relay Automation saves the active configuration in Home Assistant
+  for this account and station before disabling it. Turning it on restores the
+  saved configuration only if the disabled settings still match. If the switch
+  was already off when you installed this version or you edited it externally,
+  enable and configure the automation in Hoymiles first.
+
 ## Stable release 1.4.0
 
 [1.4.0](docs/release-1.4.0.md) includes the RC6 reliability, telemetry and privacy
-fixes. It also addresses the HACS review: Home Assistant supplies `aiohttp`, so
+fixes. It also addresses the initial HACS dependency review: Home Assistant supplies `aiohttp`, so
 it is no longer listed as an integration dependency. HACS default-store inclusion
 is still pending; use the custom-repository installation instructions below.
 
@@ -122,6 +156,36 @@ The integration currently auto-tries multiple authentication strategies:
 
 If Hoymiles rejects an account with a more specific message, the config flow should now surface that reason instead of only showing a generic authentication failure.
 
+### Local HYT readings
+
+1. In Home Assistant, open **Settings → Devices & services → Hoymiles Cloud →
+   Configure** and enable **Set up, change, or remove local HYT readings**. For a
+   new installation, select **Set up local HYT readings** after signing in.
+2. Select your station. Leave the address blank to search the local IPv4 network,
+   or enter the DTS IP address or local hostname. Home Assistant must be able to
+   reach the stick on TCP port `10081`. If Home Assistant runs on a different
+   subnet or inside a bridged container, enter the address manually.
+3. Keep the 120-second default to start. The stick refreshes its measurements
+   independently of Home Assistant. Shorter polling intervals may interfere
+   with cloud uploads on some firmware versions.
+
+The integration verifies the inverter serial against the selected cloud
+station. This candidate supports stations with one HYT inverter and no
+microinverters. It was tested with a DTS-WIFI-G1 (firmware V02.00.15) and a
+HYT-12.0HV-EUG1. The connection uses the Hoymiles local TCP protocol on port
+`10081`.
+
+Fresh Wi-Fi readings take precedence for PV, battery, grid and household power,
+battery state of charge, per-string PV and supported grid phase metrics. When
+a local value expires or is missing, its existing entity uses the available
+cloud reading. Device-dependent Wi-Fi sensors include battery health, voltage,
+temperature limits, charge and discharge energy, current battery mode and
+reserve, inverter frequency, reactive power and EPS voltages.
+
+The cloud account is still used for setup, history, energy statistics and
+controls. To turn off Wi-Fi readings, open the same setup options and select
+**Remove Wi-Fi connection for this station**.
+
 ## Usage
 
 After configuration, the integration will create:
@@ -217,29 +281,36 @@ Please note that this code was developed with the assistance of AI, which may ex
 
 - Check Home Assistant logs for details about any errors
 - Verify your Hoymiles Cloud credentials
-- If setup fails, note the exact Hoymiles message shown in the logs or config flow. Messages about `S-Miles Home` or app version requirements usually indicate an account/client compatibility issue rather than a wrong password.
-- The integration logs now include all attempted auth profiles and their returned status/message. Useful loggers are `custom_components.hoymiles_cloud.config_flow` and `custom_components.hoymiles_cloud.hoymiles_api`.
-- If a browser login works but the integration still fails, the most helpful follow-up is a sanitized network trace of the v3 login flow: the full `/iam/pub/3/auth/pre-insp` response body, the `/iam/pub/3/auth/login` request body, and the relevant request headers with secrets masked.
+- Automatic login stops at the first success. If all profiles fail, a version
+  rejection may apply to just one of them. Check the profile and error category
+  for each attempt in the integration logs.
+- For #86, include the integration version, Home Assistant version, working
+  official app and its version, and the affected profile categories. Keep
+  account details, network traces and request or response bodies private.
 - Ensure your Home Assistant instance has internet access to reach the Hoymiles Cloud API
 
 ### Auth test script
 
+The script prompts for credentials. The explicit `--try-matrix` check tests
+each profile even after success. The legacy `--dump-raw` option now shows only
+the HTTP status and whether expected fields are present.
+
 You can test live authentication outside Home Assistant without saving credentials in the repository:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --try-matrix
+python3 scripts/test_login_flow.py --try-matrix
 ```
 
 Target a single profile:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --auth-mode home_v3
+python3 scripts/test_login_flow.py --auth-mode home_v3
 ```
 
 Override the app version for installer/home testing:
 
 ```bash
-python3 scripts/test_login_flow.py --username "you@example.com" --auth-mode installer_v3 --app-version 3.7.1
+python3 scripts/test_login_flow.py --auth-mode installer_v3 --app-version 3.7.1
 ```
 
 ## Support

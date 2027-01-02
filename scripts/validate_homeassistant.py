@@ -12,12 +12,13 @@ from pathlib import Path
 import sys
 import time
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntries, ConfigEntryState, current_entry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
+from homeassistant.helpers import device_registry as dr, entity_registry as er, frame, storage
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -29,7 +30,10 @@ from custom_components.hoymiles_cloud import (  # noqa: E402
 )
 from custom_components.hoymiles_cloud import config_flow  # noqa: E402
 from custom_components.hoymiles_cloud.const import DOMAIN  # noqa: E402
+from custom_components.hoymiles_cloud.switch import HoymilesRelaySwitch  # noqa: E402
 from custom_components.hoymiles_cloud.hoymiles_api import LiveDataAuthError  # noqa: E402
+from custom_components.hoymiles_cloud.local_api import LocalEndpoint  # noqa: E402
+from custom_components.hoymiles_cloud.local_polling import LocalPoller, LocalSample, local_value  # noqa: E402
 
 
 class FakeAPI:
@@ -52,6 +56,8 @@ class FakeAPI:
     def __init__(self, session, username, password):
         self.username = username
         self.password = password
+        self.device_fetch_status = {}
+        self.denied_microinverter_station = None
 
     def configure_auth(self, **kwargs):
         pass
@@ -83,11 +89,16 @@ class FakeAPI:
         return {"con": 1, "es": {"sp": 0}, "icon": {"pile": 1}}
 
     async def get_microinverters_by_stations(self, station_id):
-        if not self.fast_polling and station_id != "station-b":
+        status_key = f"{station_id}:microinverters"
+        if station_id == self.denied_microinverter_station:
+            self.device_fetch_status[status_key] = {"ok": False}
             return {}
-        micros = {"a": {"sn": "micro-a", "id": 1, "rule": {"port": 2}}}
+        micros = {}
+        if self.fast_polling or station_id == "station-b":
+            micros["a"] = {"sn": "micro-a", "id": 1, "rule": {"port": 2}}
         if station_id == "station-b":
             micros["b"] = {"sn": "micro-b", "id": 2, "rule": {"port": 4}}
+        self.device_fetch_status[status_key] = {"ok": True, "count": len(micros)}
         return micros
 
     async def get_burst_data(self, station_id, *, serials=None):
@@ -123,7 +134,10 @@ class FakeAPI:
 
 def make_entry(username: str = "smoke@example.test") -> ConfigEntry:
     return ConfigEntry(
-        data={"username": username, "password": "good"},
+        data={
+            "username": username, "password": "good",
+            "station_metadata": {"station-a": {"name": "A"}},
+        },
         discovery_keys={}, domain=DOMAIN, minor_version=1, options={"fast_polling": FakeAPI.fast_polling},
         source="user", title="Smoke", unique_id=username, version=1,
         subentries_data=[],
@@ -154,12 +168,15 @@ async def validate_account_storage(hass: HomeAssistant) -> None:
             await setup(entry)
             runtime = hass.data[DOMAIN][entry.entry_id]
             runtime["stored_data"]["stations"]["station-a"]["account_marker"] = index
+            runtime["stored_data"]["stations"]["station-a"]["relay_restore"] = {"mode": index + 1}
             await runtime["store"].async_save(runtime["stored_data"])
         for entry in entries:
             assert await async_unload_entry(hass, entry)
         for index, entry in enumerate(entries):
             await setup(entry)
-            assert hass.data[DOMAIN][entry.entry_id]["stored_data"]["stations"]["station-a"]["account_marker"] == index
+            station_data = hass.data[DOMAIN][entry.entry_id]["stored_data"]["stations"]["station-a"]
+            assert station_data["account_marker"] == index
+            assert station_data["relay_restore"] == {"mode": index + 1}
         for entry in entries:
             assert await async_unload_entry(hass, entry)
     FakeAPI.fast_polling = previous
@@ -169,7 +186,13 @@ async def main() -> None:
     with TemporaryDirectory(prefix="hoymiles-ha-smoke-") as config_dir:
         hass = HomeAssistant(config_dir)
         hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
         frame.async_setup(hass)
+        # Newer HA versions wait for bootstrap to initialize storage before registry reads.
+        if hasattr(storage, "get_internal_store_manager"):
+            await storage.get_internal_store_manager(hass).async_initialize()
+        if hasattr(hass.config_entries, "async_wait_initialized"):
+            await hass.config_entries.async_initialize()
         hass.data[dr.DATA_REGISTRY] = dr.DeviceRegistry(hass)
         await dr.async_get(hass).async_load(load_empty=True)
         await er.async_get(hass).async_load(load_empty=True)
@@ -206,6 +229,18 @@ async def main() -> None:
         assert defaults["fast_polling"] is FakeAPI.fast_polling
         changed = await options.async_step_init({**defaults, "fast_polling": not FakeAPI.fast_polling})
         assert changed["data"]["fast_polling"] is not FakeAPI.fast_polling
+
+        unloaded_options = config_flow.OptionsFlowHandler(entry)
+        unloaded_options.hass, unloaded_options.handler = hass, entry.entry_id
+        form = await unloaded_options.async_step_init({"configure_local": True})
+        assert form["step_id"] == "local_station"
+        form = await unloaded_options.async_step_local_station({"station": "station-a"})
+        assert form["step_id"] == "local_host"
+        with patch.object(config_flow, "LocalDtsClient") as client:
+            form = await unloaded_options.async_step_local_host({"host": "192.168.10.8"})
+            assert form["errors"] == {"base": "local_entry_not_loaded"}
+            client.assert_not_called()
+
         entities: dict[str, list] = {}
         reauth_requests: list[str] = []
 
@@ -256,6 +291,37 @@ async def main() -> None:
                 for suffix in ("energy_today", "month", "year", "total"):
                     entity = next(e for e in entities["sensor"] if e.unique_id == f"{DOMAIN}_station-a_grid_{direction}_{suffix}")
                     assert entity.native_value == expected
+            station["real_time_data"] = saved_real
+
+            # Fresh local power must win over the older cloud charging state.
+            from custom_components.hoymiles_cloud.binary_sensor import (
+                DESCRIPTIONS,
+                HoymilesBinarySensor,
+            )
+
+            charging_description = next(d for d in DESCRIPTIONS if d.key == "battery_charging")
+            charging = HoymilesBinarySensor(coordinator, "station-a", "A", charging_description)
+            station["real_time_data"] = {"reflux_station_data": {"flows": [{"in": 10}]}}
+            saved_capabilities = station["capabilities"]
+            station["capabilities"] = {**saved_capabilities, "battery_telemetry": True}
+            with patch(
+                "custom_components.hoymiles_cloud.local_polling.time",
+                SimpleNamespace(monotonic=lambda: 100),
+            ):
+                for power, expected in ((300, False), (-300, True), (0, None)):
+                    station["local_telemetry"] = LocalSample(1000, 130, {"battery_power": power})
+                    assert charging.available and charging.is_on is expected
+                station["local_telemetry"] = LocalSample(1000, 99, {"battery_power": 300})
+                assert charging.available and charging.is_on is True
+
+                station["local_telemetry"] = LocalSample(1000, 130, {"battery_power": -300})
+                station["capabilities"] = {**saved_capabilities, "battery_telemetry": False}
+                coordinator.last_update_success = False
+                assert charging_description.exists_fn(station)
+                assert charging.available and charging.is_on is True
+                coordinator.last_update_success = True
+            station.pop("local_telemetry")
+            station["capabilities"] = saved_capabilities
             station["real_time_data"] = saved_real
 
             module_voltage = next(e for e in entities["sensor"] if e.unique_id == f"{DOMAIN}_station-b_micro_micro-b_pv4_v")
@@ -337,10 +403,52 @@ async def main() -> None:
             await hass.async_block_till_done()
             assert len(entities["sensor"]) == once, "discovery duplicated entities"
 
-            # A successful write followed by an unreadable settings response
-            # must retain the user's draft even if the old coordinator data
-            # had readable settings. This checks an awaited refresh occurs.
             runtime = hass.data[DOMAIN][entry.entry_id]
+
+            relay = HoymilesRelaySwitch(coordinator, runtime["api"], "station-a", "Synthetic", runtime)
+            original = {"mode": 3, "data": {"k_3": {"mode": 5, "limit": 42}}}
+
+            async def toggle(sid, enabled, *, saved_payload, save_payload):
+                if enabled:
+                    return saved_payload == original
+                await save_payload(original)
+                return True
+
+            with (
+                patch.object(runtime["api"], "set_relay_enabled", toggle),
+                patch.object(coordinator, "async_request_refresh", AsyncMock()) as relay_refresh,
+            ):
+                try:
+                    await relay.async_turn_on()
+                except HomeAssistantError:
+                    pass
+                else:
+                    raise AssertionError("Missing relay backup must fail the action")
+                relay_refresh.assert_not_awaited()
+                await relay.async_turn_off()
+                stored = await runtime["store"].async_load()
+                assert stored["stations"]["station-a"]["relay_restore"] == original
+                assert "relay_restore" not in stored["stations"]["station-b"]
+                await relay.async_turn_on()
+                stored = await runtime["store"].async_load()
+                assert "relay_restore" not in stored["stations"]["station-a"]
+                assert relay_refresh.await_count == 2
+
+            # Failed mode writes must fail the HA action.
+            from custom_components.hoymiles_cloud.select import HoymilesBatteryModeSelect, MODE_OPTIONS
+            mode_select = HoymilesBatteryModeSelect(coordinator, runtime["api"], "station-a", "Synthetic station")
+            with patch.object(runtime["api"], "set_battery_mode", AsyncMock(return_value=False)) as write, patch.object(coordinator, "async_request_refresh", AsyncMock()) as refresh:
+                try:
+                    await mode_select.async_select_option(MODE_OPTIONS[1])
+                except HomeAssistantError:
+                    pass
+                else:
+                    raise AssertionError("failed mode write reported successful HA action")
+                write.assert_awaited_once()
+                refresh.assert_not_awaited()
+            with patch.object(runtime["api"], "set_battery_mode", AsyncMock(return_value=True)), patch.object(coordinator, "async_request_refresh", AsyncMock()) as refresh, patch.object(mode_select, "async_write_ha_state"):
+                await mode_select.async_select_option(MODE_OPTIONS[1])
+                refresh.assert_awaited_once()
             # Keep the integration clock below the refresh interval to cover fresh boots.
             with patch("custom_components.hoymiles_cloud.time", SimpleNamespace(
                 monotonic=lambda: 1.0, time=time.time
@@ -366,6 +474,9 @@ async def main() -> None:
                     await coordinator.async_refresh()
                     assert not coordinator.data["station-a"]["battery_settings"]["readable"]
             station = coordinator.data["station-a"]
+            # A successful write followed by an unreadable settings response
+            # must retain the user's draft even if the old coordinator data
+            # had readable settings. This checks an awaited refresh occurs.
             station["battery_settings"] = {"readable": True}
             station["schedule_editor"] = {
                 "modes": {8: {"validation_errors": [], "draft": {"periods": []}}}
@@ -409,6 +520,37 @@ async def main() -> None:
             assert reauth_requests, "HA did not request reauthentication"
             FakeAPI.auth_failure = False
 
+            api = runtime["api"]
+            previous_micros = coordinator.data["station-b"]["devices"]["microinverters"]
+            assert previous_micros
+            with patch("custom_components.hoymiles_cloud.DEFAULT_STATIC_REFRESH_INTERVAL", 0):
+                with patch.object(api, "get_microinverters_by_stations", side_effect=TimeoutError):
+                    await coordinator.async_refresh()
+                assert coordinator.data["station-b"]["devices"]["microinverters"] == previous_micros
+
+                api.denied_microinverter_station = "station-b"
+                await coordinator.async_refresh()
+                devices = coordinator.data["station-b"]["devices"]
+                assert devices["microinverters"] == previous_micros
+                assert not devices["microinverters_confirmed_absent"]
+
+                runtime["static_station_cache"].pop("station-b")
+                await coordinator.async_refresh()
+                devices = coordinator.data["station-b"]["devices"]
+                assert devices["microinverters"] == {}
+                assert not devices["microinverters_confirmed_absent"]
+
+                api.denied_microinverter_station = "station-a" if not FakeAPI.fast_polling else None
+                endpoint = LocalEndpoint("192.168.10.8", "430100000000", "214400000000", 2)
+                with patch.object(api, "get_inverters", return_value=[{"sn": endpoint.inverter_sn}]):
+                    await coordinator.async_refresh()
+                assert coordinator.data["station-b"]["devices"]["microinverters"] == previous_micros
+                if not FakeAPI.fast_polling:
+                    local = LocalPoller({"station-a": endpoint}, 120, lambda: None)
+                    local.telemetry["station-a"] = LocalSample(1000, 130, {"pv_power": 42})
+                    attached = local.attach(coordinator.data)["station-a"]
+                    assert local_value(attached, "pv_power", now=100) == 42
+
             assert await async_unload_entry(hass, entry)
             assert entry.entry_id not in hass.data[DOMAIN]
             if FakeAPI.fast_polling:
@@ -428,12 +570,23 @@ async def main() -> None:
             flow = config_flow.ConfigFlow()
             flow.hass = hass
             flow.context = {"entry_id": entry.entry_id}
+
+            def check_password_field(form_schema):
+                schema = form_schema.schema
+                field = next(field for field in schema if field == "password")
+                assert schema[field].serialize()["selector"]["text"]["type"] == "password"
+                assert not callable(field.default), "Form must never send a password default"
+
+            check_password_field((await flow.async_step_user())["data_schema"])
+            check_password_field(config_flow._build_user_schema({"password": "synthetic"}))
             form = await flow.async_step_reauth(dict(entry.data))
+            check_password_field(form["data_schema"])
             assert form["type"] == "form"
             mismatch = await flow.async_step_reauth_confirm({
                 "username": "different@example.test", "password": "good",
                 "auth_mode": "auto", "app_version": "",
             })
+            check_password_field(mismatch["data_schema"])
             assert mismatch["errors"]["base"] == "account_mismatch"
             assert not reloads
             success = await flow.async_step_reauth_confirm({

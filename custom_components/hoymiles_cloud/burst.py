@@ -8,12 +8,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 import logging
 import math
 import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    from homeassistant.util import dt as dt_util
+except ImportError:  # Standalone tests.
+    dt_util = None
 
 _LOGGER = logging.getLogger(__name__)
 MIN_DELAY = 1.5
@@ -55,17 +60,28 @@ def inverter_targets(station: dict[str, Any]) -> dict[str, int]:
     return targets
 
 
-def _timestamp_current(data: dict[str, Any], station: dict[str, Any], now: float, max_age: float) -> bool:
-    """Check vendor time only with an explicit station timezone; never use HA's."""
-    stamp = data.get("t")
-    info = station.get("station_info", {})
-    zone = info.get("timezone")
+async def _station_zone(station: dict[str, Any]) -> tzinfo | None:
+    """Load station timezone data without blocking the poller's event loop."""
+    info = station.get("station_info")
+    zone = info.get("timezone") if isinstance(info, dict) else None
     zone = zone.get("name") if isinstance(zone, dict) else zone
-    if not isinstance(stamp, str) or not isinstance(zone, str):
+    if not isinstance(zone, str) or not zone:
+        return None
+    try:
+        if dt_util is not None and hasattr(dt_util, "async_get_time_zone"):
+            return await dt_util.async_get_time_zone(zone)
+        return await asyncio.to_thread(ZoneInfo, zone)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+
+
+def _timestamp_current(stamp: Any, zone: tzinfo | None, now: float, max_age: float) -> bool:
+    """Use vendor wall time only when the station timezone is known."""
+    if zone is None or not isinstance(stamp, str):
         return True
     try:
-        local = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo(zone))
-    except (ValueError, ZoneInfoNotFoundError):
+        local = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone)
+    except ValueError:
         return True
     age = now - local.astimezone(timezone.utc).timestamp()
     return -30 <= age <= max_age
@@ -224,6 +240,12 @@ class BurstPoller:
                     data = await asyncio.wait_for(self.api.get_burst_data(sid, serials=requested), timeout=45)
                 if self._stopped or self._auth_failed:
                     break
+                stamp = data.get("t")
+                zone = None
+                if data.get("con") == 1 and isinstance(stamp, str):
+                    zone = await _station_zone(station)
+                    if self._stopped or self._auth_failed:
+                        break
                 now = self.clock()
                 delay = poll_delay(data)
                 changed = now
@@ -231,7 +253,10 @@ class BurstPoller:
                     changed = previous.changed
                 age_limit = max(30, delay * 3)
                 state = "live" if data.get("con") == 1 else "offline"
-                if state == "live" and (now - changed > age_limit or not _timestamp_current(data, station, self.wall_clock(), age_limit)):
+                if state == "live" and (
+                    now - changed > age_limit
+                    or not _timestamp_current(stamp, zone, self.wall_clock(), age_limit)
+                ):
                     state = "stale"
                 self.samples.setdefault(sid, {})[scope] = Sample(data, now, changed, delay, state)
                 self.failures.pop(key, None)
