@@ -522,61 +522,103 @@ def test_get_relay_settings_success_exposes_payload() -> None:
     assert session.requests[1]["kwargs"]["json"] == {"id": "relay-job"}
 
 
-def test_set_relay_enabled_turns_on_default_nested_mode() -> None:
-    """Relay enable writes should seed a default k_2 mode when the payload is fully off."""
-    session = FakeSession(
-        [
-            {
-                "status": "0",
-                "message": "success",
-                "data": "relay-read",
-            },
-            {
-                "status": "0",
-                "message": "success",
-                "data": {
-                    "code": 0,
-                    "data": {
-                        "mode": 0,
-                        "data": {
-                            "k_2": {"mode": 0},
-                            "k_3": {"mode": 0},
-                        },
-                    },
-                },
-            },
-            {
-                "status": "0",
-                "message": "success",
-                "data": "relay-write",
-            },
-            {
-                "status": "0",
-                "message": "success",
-                "data": {"code": 0, "data": []},
-            },
-        ]
-    )
-    api = HoymilesAPI(session, "user@example.com", "secret")
-    api._token = "token"
-    api._token_expires_at = 9999999999
+def test_relay_does_not_invent_settings_when_no_snapshot_exists():
+    from unittest.mock import AsyncMock
 
-    success = asyncio.run(api.set_relay_enabled("123", True))
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    api.get_relay_settings = AsyncMock(return_value={
+        "readable": True, "writable": True,
+        "data": {"mode": 0, "data": {"k_2": {"mode": 0}, "k_3": {"mode": 0}}},
+    })
+    api._write_relay_payload = AsyncMock(return_value=True)
+    assert not asyncio.run(api.set_relay_enabled("123", True))
+    api._write_relay_payload.assert_not_awaited()
 
-    assert success is True
-    assert session.requests[2]["kwargs"]["json"] == {
-        "action": 1014,
-        "data": {
-            "sid": 123,
-            "data": {
-                "mode": 1,
-                "data": {
-                    "k_2": {"mode": 2},
-                    "k_3": {"mode": 0},
-                },
-            },
-        },
-    }
+
+def test_relay_persists_exact_configuration_and_protects_external_edits():
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    original = {"mode": 3, "data": {"k_2": {"mode": 0}, "k_3": {"mode": 4, "limit": 56}},
+                "other": {"items": [1, 2]}}
+    disabled = deepcopy(original)
+    disabled["mode"] = disabled["data"]["k_3"]["mode"] = 0
+    settings = {"readable": True, "writable": True, "data": original}
+    saved = {}
+
+    async def persist(payload):
+        assert not api._write_relay_payload.await_count
+        saved["payload"] = deepcopy(payload)
+
+    async def exercise():
+        api.get_relay_settings = AsyncMock(return_value=settings)
+        api._write_relay_payload = AsyncMock(return_value=True)
+        assert await api.set_relay_enabled("123", False, save_payload=persist)
+        assert saved["payload"] == original
+        api._write_relay_payload.assert_awaited_once_with("123", disabled)
+        assert settings["data"]["mode"] == 3
+        settings["data"] = disabled
+        assert await api.set_relay_enabled("123", False, save_payload=persist)
+        assert api._write_relay_payload.await_count == 1
+
+        # A new client after reload should be able to restore the saved rule.
+        restored = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+        restored.get_relay_settings = AsyncMock(return_value=settings)
+        restored._write_relay_payload = AsyncMock(return_value=True)
+        settings["data"]["other"]["items"].append(3)
+        assert not await restored.set_relay_enabled("123", True, saved_payload=saved["payload"])
+        restored._write_relay_payload.assert_not_awaited()
+        settings["data"]["other"]["items"].pop()
+        assert await restored.set_relay_enabled("123", True, saved_payload=saved["payload"])
+        restored._write_relay_payload.assert_awaited_once_with("123", original)
+
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"mode": 1, "data": {"k_3": None}}])
+def test_unusable_relay_data_never_writes(payload):
+    from unittest.mock import AsyncMock
+
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    api.get_relay_settings = AsyncMock(return_value={"readable": True, "writable": True, "data": payload})
+    api._write_relay_payload = AsyncMock()
+    save = AsyncMock()
+    assert not asyncio.run(api.set_relay_enabled("123", False, save_payload=save))
+    save.assert_not_awaited()
+    api._write_relay_payload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode,block,writable", [
+    (7, {}, True), (7, None, True), (7, [], True), (7, {"meter_power": 42}, False),
+    (2, {}, True), (8, {}, True), (1, {}, True), (5, {}, True),
+])
+def test_battery_writes_require_live_settings_and_permission(mode, block, writable):
+    from unittest.mock import AsyncMock
+
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    api.get_battery_settings = AsyncMock(return_value={
+        "readable": True, "writable": writable, "available_modes": [mode],
+        "mode_data": {f"k_{mode}": block},
+    })
+    api.apply_battery_mode_payload = AsyncMock(return_value=True)
+    assert not asyncio.run(api.set_battery_mode("123", mode))
+    assert not asyncio.run(api.set_battery_mode_settings("123", mode, {"reserve_soc": 12}))
+    assert not asyncio.run(api.set_battery_mode_settings("123", mode, {}, merge=False))
+    api.apply_battery_mode_payload.assert_not_awaited()
+
+
+def test_off_grid_has_no_parameters_but_must_be_explicitly_present():
+    from unittest.mock import AsyncMock
+
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    settings = {"readable": True, "writable": True, "available_modes": [4], "mode_data": {}}
+    api.get_battery_settings = AsyncMock(return_value=settings)
+    api.apply_battery_mode_payload = AsyncMock(return_value=True)
+    assert not asyncio.run(api.set_battery_mode("123", 4))
+    settings["mode_data"]["k_4"] = {}
+    assert asyncio.run(api.set_battery_mode("123", 4))
+    api.apply_battery_mode_payload.assert_awaited_once_with("123", 4, {})
 
 
 def test_get_module_channel_data_returns_last_series_values() -> None:
@@ -1030,3 +1072,33 @@ def test_rejected_login_only_reports_normalized_results(caplog):
     assert marker not in api.last_auth_attempt_summary
     assert marker not in repr(api.last_auth_attempts)
     assert marker not in caplog.text
+
+
+def test_relay_requires_permission_and_durable_storage_before_disable():
+    from unittest.mock import AsyncMock
+
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    settings = {"readable": True, "writable": False, "data": {"mode": 2, "data": {}}}
+    api.get_relay_settings = AsyncMock(return_value=settings)
+    api._write_relay_payload = AsyncMock()
+    save = AsyncMock(side_effect=OSError("synthetic storage failure"))
+    assert not asyncio.run(api.set_relay_enabled("123", False, save_payload=save))
+    save.assert_not_awaited()
+    settings["writable"] = True
+    assert not asyncio.run(api.set_relay_enabled("123", False))
+    with pytest.raises(OSError):
+        asyncio.run(api.set_relay_enabled("123", False, save_payload=save))
+    api._write_relay_payload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["battery", "relay"])
+@pytest.mark.parametrize("level", ["outer", "job", "settings"])
+def test_explicit_control_write_denial_survives_successful_read(kind, level):
+    api = HoymilesAPI(FakeSession([]), "sample@example.test", "synthetic")
+    payload = {"mode": 1, "data": {"k_1": {"reserve_soc": 12}}}
+    job = {"code": 0, "data": payload}
+    response = {"status": "0", "message": "success", "data": job}
+    {"outer": response, "job": job, "settings": payload}[level]["writable"] = False
+    result = getattr(api, f"_parse_{kind}_settings_response")(response)
+    assert result["readable"] is True
+    assert result["writable"] is False

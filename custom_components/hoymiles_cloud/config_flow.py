@@ -11,6 +11,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .auth import AUTH_ERROR_NO_ACCESSIBLE_STATIONS, auth_error_to_config_error
 from .const import (
@@ -40,7 +41,9 @@ def _build_user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "")): str,
-            vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+            vol.Required(CONF_PASSWORD): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
             vol.Required(
                 CONF_AUTH_MODE,
                 default=defaults.get(CONF_AUTH_MODE, AUTH_MODE_AUTO),
@@ -174,7 +177,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if entry is None:
             return self.async_abort(reason="unknown")
         errors: dict[str, str] = {}
-        defaults = {CONF_USERNAME: entry.data[CONF_USERNAME], CONF_PASSWORD: "",
+        defaults = {CONF_USERNAME: entry.data[CONF_USERNAME],
                     CONF_AUTH_MODE: entry.data.get(CONF_AUTH_MODE, AUTH_MODE_AUTO),
                     CONF_APP_VERSION: entry.data.get(CONF_APP_VERSION, "")}
         if user_input is not None:

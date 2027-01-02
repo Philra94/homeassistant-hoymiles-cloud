@@ -595,7 +595,10 @@ def relay_settings_enabled(relay_settings: dict[str, Any] | None) -> bool:
         return False
 
     for key in ("k_2", "k_3"):
-        mode = nested.get(key, {}).get("mode")
+        rule = nested.get(key)
+        if not isinstance(rule, dict):
+            continue
+        mode = rule.get("mode")
         if isinstance(mode, int) and mode != 0:
             return True
 
