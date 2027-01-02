@@ -490,13 +490,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         auth_result = await api.authenticate()
-    except Exception as err:
-        raise ConfigEntryNotReady(f"Unable to authenticate with Hoymiles Cloud: {err}") from err
+    except Exception:
+        raise ConfigEntryNotReady("Unable to authenticate with Hoymiles Cloud") from None
 
     if not auth_result:
         raise ConfigEntryAuthFailed(
             "Hoymiles authentication failed: "
-            f"{api.last_auth_status} - {api.last_auth_message} "
+            f"{api.last_auth_error_key} "
             f"({api.last_auth_attempt_summary})"
         )
 
@@ -793,7 +793,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await api._ensure_authenticated()
         except LiveDataAuthError as err:
             raise ConfigEntryAuthFailed(
-                f"Hoymiles authentication failed: {api.last_auth_status} - {api.last_auth_message}"
+                f"Hoymiles authentication failed: {api.last_auth_error_key}"
             ) from err
         results = await asyncio.gather(
             *(_station_update(station_id) for station_id in stations),

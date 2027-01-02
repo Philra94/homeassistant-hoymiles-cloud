@@ -1,7 +1,8 @@
 """Authentication helpers for the Hoymiles Cloud integration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 
 
 AUTH_ERROR_APP_UPDATE_REQUIRED = "app_update_required"
@@ -19,10 +20,10 @@ class AuthAttempt:
     method: str
     client_profile: str
     success: bool
-    status: str | None = None
-    message: str | None = None
-    token: str | None = None
-    app_version: str | None = None
+    status: str | None = field(default=None, repr=False)
+    message: str | None = field(default=None, repr=False)
+    token: str | None = field(default=None, repr=False)
+    app_version: str | None = field(default=None, repr=False)
     variant: str | None = None
     # The request never got an answer (DNS, connect, timeout, non-JSON reply),
     # so this attempt says nothing about whether the credentials are valid.
@@ -37,8 +38,10 @@ class AuthAttempt:
 
     def summary(self) -> str:
         """Return a compact human-readable summary for diagnostics."""
-        version = f"/{self.app_version}" if self.app_version else ""
-        outcome = "ok" if self.success else f"{self.status or '?'}:{self.message or '<no message>'}"
+        version = ""
+        if self.app_version and re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,3}){1,2}", self.app_version):
+            version = f"/{self.app_version}"
+        outcome = "ok" if self.success else self.error_key
         variant = f" ({self.variant})" if self.variant else ""
         return f"{self.method}[{self.client_profile}{version}]{variant} -> {outcome}"
 

@@ -11,6 +11,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .auth import AUTH_ERROR_NO_ACCESSIBLE_STATIONS, auth_error_to_config_error
 from .const import (
@@ -40,7 +41,9 @@ def _build_user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "")): str,
-            vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+            vol.Required(CONF_PASSWORD): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
             vol.Required(
                 CONF_AUTH_MODE,
                 default=defaults.get(CONF_AUTH_MODE, AUTH_MODE_AUTO),
@@ -91,10 +94,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             authenticated = await api.authenticate()
             if not authenticated:
                 _LOGGER.error(
-                    "Hoymiles authentication rejected via %s: %s - %s (%s)",
+                    "Hoymiles authentication rejected via %s: %s (%s)",
                     api.last_auth_attempt,
-                    api.last_auth_status,
-                    api.last_auth_message,
+                    api.last_auth_error_key,
                     api.last_auth_attempt_summary,
                 )
                 errors["base"] = auth_error_to_config_error(api.last_auth_error_key)
@@ -131,7 +133,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_confirm()
 
         except Exception as err:
-            _LOGGER.error("Error connecting to Hoymiles API: %s", err)
+            _LOGGER.error("Error connecting to Hoymiles API: %s", type(err).__name__)
             errors["base"] = "cannot_connect"
             return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
@@ -175,7 +177,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if entry is None:
             return self.async_abort(reason="unknown")
         errors: dict[str, str] = {}
-        defaults = {CONF_USERNAME: entry.data[CONF_USERNAME], CONF_PASSWORD: "",
+        defaults = {CONF_USERNAME: entry.data[CONF_USERNAME],
                     CONF_AUTH_MODE: entry.data.get(CONF_AUTH_MODE, AUTH_MODE_AUTO),
                     CONF_APP_VERSION: entry.data.get(CONF_APP_VERSION, "")}
         if user_input is not None:
@@ -200,7 +202,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 elif not authenticated:
                     errors["base"] = auth_error_to_config_error(api.last_auth_error_key)
             except Exception as err:
-                _LOGGER.debug("Reauthentication failed: %s", err)
+                _LOGGER.debug("Reauthentication failed: %s", type(err).__name__)
                 errors["base"] = "cannot_connect"
             if not errors:
                 for other in self.hass.config_entries.async_entries(DOMAIN):
